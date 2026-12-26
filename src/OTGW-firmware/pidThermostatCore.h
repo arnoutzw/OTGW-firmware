@@ -45,6 +45,11 @@ static constexpr uint32_t PID_COMMAND_REFRESH_MS       = 25000UL;   // 25 s (< 6
 static constexpr uint32_t PID_OUTSIDE_STALE_MS         = 1800000UL; // 30 min
 static constexpr uint32_t PID_ISENSE_SYNC_SUPPRESS_MS  = 95000UL;   // covers 2x 42 s iSense cycles
 
+// A heat pump that is stopped can stay off for about an hour, so short dips
+// in the demand must not reach it.
+static constexpr uint32_t PID_STOP_CONFIRM_MS          = 300000UL;  // room above the band this long before CH=0
+static constexpr float    PID_FLOW_SLEW_C_PER_S        = 1.0f / 60.0f; // flow setpoint moves at most 1 °C per minute
+
 enum class PidAction : uint8_t {
   None = 0,     // No serial command needed on this tick
   Heat,         // Send CH=1 and CS=<flowSetpoint>
@@ -95,6 +100,8 @@ struct PidController {
   bool        bHasIsenseTrSet  = false;
   bool        bDhwActive       = false;
   bool        bBoilerChActive  = false;
+  bool        bHasSlaveStatus  = false;
+  bool        bAboveBand       = false;  // Room is above target + deadband since aboveBandSinceMs
 
   float       fRoomTemp        = 0.0f;
   float       fOutsideTemp     = PID_DEFAULT_OUTSIDE_TEMP_C;
@@ -106,6 +113,7 @@ struct PidController {
   float       fITerm           = 0.0f;
   float       fDTerm           = 0.0f;
   float       fOutputFlow      = 0.0f;
+  float       fSlewedFlow      = 0.0f;   // fOutputFlow before rounding
 
   float       fPrevRoomTemp    = 0.0f;
   float       fFilteredDeriv   = 0.0f;
@@ -118,6 +126,7 @@ struct PidController {
   uint32_t    lastOutsideTempMs   = 0;
   uint32_t    lastComputeMs       = 0;
   uint32_t    lastStateChangeMs   = 0;
+  uint32_t    aboveBandSinceMs    = 0;
   uint32_t    lastCommandSendMs   = 0;
   uint32_t    ignoreIsenseUntilMs = 0;
   bool        bHasStateChange     = false;
@@ -155,6 +164,7 @@ struct PidController {
   }
 
   void onSlaveStatus(uint8_t slaveStatus) {
+    bHasSlaveStatus = true;
     bBoilerChActive = (slaveStatus & 0x02) != 0;
     bDhwActive      = (slaveStatus & 0x04) != 0;
   }
@@ -327,8 +337,22 @@ struct PidController {
       const uint32_t minOnMs  = (uint32_t)cfg.iMinOnSec * 1000UL;
       const uint32_t minOffMs = (uint32_t)cfg.iMinOffSec * 1000UL;
 
+      // Taking over (switched on, after a restart or a failsafe) while the
+      // boiler already heats: keep it going instead of starting from idle.
+      const bool wasHeating = bHeating;
+      if (!bControllingPic && !bHeating && bBoilerChActive && fError >= -deadband) {
+        bHeating = true;
+        lastStateChangeMs = nowMs;
+        bHasStateChange = true;
+      }
+
+      const bool above = fError < -deadband;
+      if (above && !bAboveBand) aboveBandSinceMs = nowMs;
+      bAboveBand = above;
+      const bool stopConfirmed = above && (uint32_t)(nowMs - aboveBandSinceMs) >= PID_STOP_CONFIRM_MS;
+
       if (bHeating) {
-        if (fError < -deadband && (!bHasStateChange || sinceChangeMs >= minOnMs)) {
+        if (stopConfirmed && (!bHasStateChange || sinceChangeMs >= minOnMs)) {
           bHeating = false;
           lastStateChangeMs = nowMs;
           bHasStateChange = true;
@@ -346,13 +370,21 @@ struct PidController {
       const bool satHigh = (preIntegralFlow >= maxFlow) && (fError > 0.0f);
       const bool satLow  = (!bHeating || preIntegralFlow <= minFlow) && (fError < 0.0f);
 
-      if (!bDhwActive && !satHigh && !satLow) {
+      // Demand that the boiler does not follow must not wind up the integral.
+      const bool notFollowed = bHasSlaveStatus && !bBoilerChActive && (fError > 0.0f);
+
+      if (!bDhwActive && !satHigh && !satLow && !notFollowed) {
         fITerm = clampf(fITerm + cfg.fKi * fError * dtSec, -PID_INTEGRAL_CLAMP_C, PID_INTEGRAL_CLAMP_C);
       }
 
       if (bHeating) {
         const float rawFlow = fBaseFlow + fPTerm + fITerm + fDTerm;
-        fOutputFlow = roundTenth(clampf(rawFlow, minFlow, maxFlow));
+        const float wanted = clampf(rawFlow, minFlow, maxFlow);
+        const float maxMove = PID_FLOW_SLEW_C_PER_S * dtSec;
+        // A new run starts at the wanted temperature; within a run it moves gradually.
+        fSlewedFlow = wasHeating ? clampf(wanted, fSlewedFlow - maxMove, fSlewedFlow + maxMove) : wanted;
+        fSlewedFlow = clampf(fSlewedFlow, minFlow, maxFlow);
+        fOutputFlow = roundTenth(fSlewedFlow);
         runState = PidRunState::Heating;
       } else {
         fOutputFlow = 0.0f;

@@ -242,6 +242,96 @@ static void test_millis_rollover() {
   assert(r2.action == PidAction::Heat);
 }
 
+// Feeds a constant room temperature every 10 s from fromMs up to and including toMs.
+static PidStepResult run(PidController &pid, PidConfig &cfg, float room, uint32_t fromMs, uint32_t toMs) {
+  PidStepResult r;
+  for (uint32_t t = fromMs; t <= toMs; t += 10000) {
+    pid.onRoomTemp(room, t);
+    pid.onOutsideTemp(10.0f, t);
+    r = pid.step(cfg, t);
+  }
+  return r;
+}
+
+static void test_short_target_dip_does_not_stop() {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.fTargetTemp = 20.0f;
+  PidController pid;
+  pid.onSlaveStatus(0x02);
+  run(pid, cfg, 19.5f, 10000, 1000000);   // long past iMinOnSec
+  assert(pid.bHeating);
+
+  // Target 2 C lower for just under 5 minutes, then back: CH stays on throughout.
+  pid.onExternalTargetSet(cfg, 18.0f, 1005000);
+  run(pid, cfg, 19.5f, 1010000, 1300000);
+  assert(pid.bHeating);
+  pid.onExternalTargetSet(cfg, 20.0f, 1305000);
+  run(pid, cfg, 19.5f, 1310000, 1400000);
+  assert(pid.bHeating);
+  assert(!pid.bAboveBand);
+
+  // A lasting lower target does stop it, after the confirmation.
+  pid.onExternalTargetSet(cfg, 18.0f, 1405000);
+  run(pid, cfg, 19.5f, 1410000, 1700000);
+  assert(pid.bHeating);
+  PidStepResult r = run(pid, cfg, 19.5f, 1710000, 1710000);
+  assert(!pid.bHeating);
+  assert(r.action == PidAction::Idle);
+}
+
+static void test_flow_setpoint_moves_gradually() {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.fTargetTemp = 20.0f;
+  cfg.fKi = 0.0f;
+  PidController pid;
+  run(pid, cfg, 19.5f, 10000, 100000);
+  const float before = pid.fOutputFlow;   // 27 + 5 = 32
+  assert(approx(before, 32.0f));
+  cfg.fTargetTemp = 19.5f;                // wants 26.65
+  run(pid, cfg, 19.5f, 110000, 110000);
+  assert(before - pid.fOutputFlow <= 0.25f);
+  run(pid, cfg, 19.5f, 120000, 160000);   // one minute in total
+  assert(approx(before - pid.fOutputFlow, 1.0f, 0.11f));
+  run(pid, cfg, 19.5f, 170000, 600000);
+  assert(approx(pid.fOutputFlow, 26.65f, 0.11f));
+}
+
+static void test_takeover_keeps_running_boiler_on() {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.fTargetTemp = 20.0f;
+  PidController pid;
+  pid.onSlaveStatus(0x02);                // boiler heats for the iSense
+  PidStepResult r = run(pid, cfg, 20.05f, 10000, 10000); // inside the deadband
+  assert(r.action == PidAction::Heat);
+
+  PidController cold;
+  cold.onSlaveStatus(0x00);
+  r = run(cold, cfg, 20.05f, 10000, 10000);
+  assert(r.action == PidAction::Idle);
+
+  PidController warm;                     // too warm: no reason to go on
+  warm.onSlaveStatus(0x02);
+  r = run(warm, cfg, 20.5f, 10000, 10000);
+  assert(r.action == PidAction::Idle);
+}
+
+static void test_integral_holds_while_boiler_does_not_follow() {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.fTargetTemp = 20.0f;
+  PidController pid;
+  pid.onSlaveStatus(0x00);
+  run(pid, cfg, 19.0f, 10000, 3600000);
+  assert(pid.bHeating);
+  assert(pid.fITerm == 0.0f);
+  pid.onSlaveStatus(0x02);
+  run(pid, cfg, 19.0f, 3610000, 3700000);
+  assert(pid.fITerm > 0.1f);
+}
+
 int main() {
   test_disabled_by_default();
   test_failsafe_without_room_temp();
@@ -251,6 +341,10 @@ int main() {
   test_dhw_freezes_integral();
   test_isense_setpoint_input_and_ha_independence();
   test_disable_and_mode_off();
+  test_short_target_dip_does_not_stop();
+  test_flow_setpoint_moves_gradually();
+  test_takeover_keeps_running_boiler_on();
+  test_integral_holds_while_boiler_does_not_follow();
   test_millis_rollover();
   printf("ALL PID THERMOSTAT TESTS PASSED!\n");
   return 0;
