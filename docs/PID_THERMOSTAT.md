@@ -1,0 +1,70 @@
+# Embedded Weather-Compensated PID Thermostat (ESP8266 OTGW 1.x)
+
+This fork of `OTGW-firmware` (`v1.7.11`) adds a lightweight, zero-allocation weather-compensated PID thermostat directly on the ESP8266, designed for setups where a wall thermostat (such as a **Remeha iSense**) stays connected as:
+
+1. **Room temperature sensor** (OpenTherm MsgID 24, `Tr`)
+2. **Manual / schedule setpoint input** (OpenTherm MsgID 16, `TrSet`)
+3. **Hardware failsafe** (via PIC 6.x `CS>=8.0` expiry + explicit release)
+
+## Why use this instead of `TT=` on a Remeha iSense?
+
+On PIC `gateway 6.x`, changing a remote override on a Remeha iSense (`TStatISense = 1`) forces a clear-before-set cycle (`TrOverride = 0.00` → 42 s fallback to the iSense's internal setpoint → new override). By regulating the boiler/heat pump directly with `CS=` (MsgID 1) and `CH=` (MsgID 0):
+
+- Target changes from Home Assistant take effect **immediately** (no 42 s fallback jump).
+- Physical dial turns or schedule steps on the Remeha iSense (`TrSet` changes >= 0.05 °C) are **automatically adopted** as the new PID target (`PIDfollowisense = true`).
+- Optional LCD mirroring (`PIDsynctoisense = true`, off by default) sends `TT=` to the iSense with a 95 s suppression window so the 42 s clear-before-set blip is ignored.
+
+## Hardware Failsafe Design (PIC 6.x)
+
+- **Heating:** sends `CH=1` and `CS=<flow_setpoint>` (clamped to `[PIDminflow, PIDmaxflow]`, refreshed every 25 s).
+- **Idle / Mode Off:** sends `CH=0` and `CS=8.00` (refreshed every 25 s). Because `CS >= 8.0 °C`, PIC 6.x `CommandExpiry` stays armed — if the ESP8266 ever hangs, crashes, or loses power, the PIC automatically expires `CS=` after 60–120 s and restores both `MsgID 0` (`CH`) and `MsgID 1` (`TSet`) transparently back to the Remeha iSense.
+- **Stale room temperature or PID disabled:** immediately sends `CH=1` and `CS=0`, handing full control back to the Remeha iSense.
+
+## Control Loop
+
+- **Weather-compensated base curve:** `baseFlow = curveOffset + curveSlope * max(0, target - Toutside)` (falls back to `10.0 °C` if `Toutside` is unavailable/stale > 30 min).
+- **PID trim:** proportional (`Kp * error`), anti-windup integral (`Ki * integral(error)`, clamped `±10 °C`, frozen during DHW draws and output saturation), and EMA-filtered derivative on measurement (`Kd`, default `0.0`).
+- **Heat-pump compressor protection:** hysteresis deadband (`±0.15 °C` default), minimum on-time (`600 s` default), and minimum off-time (`300 s` default).
+
+## Home Assistant MQTT Auto-Discovery
+
+Announced automatically under the existing OTGW device:
+
+- **`climate` — PID Thermostat:** `off` / `heat`, instant target control (`<pub>/pid/target` & `<sub >/pid/target`), current temperature from `<pub>/Tr`, action from `<pub>/pid/action`.
+- **`switch` — PID Thermostat Enable:** opt-in master enable (`OFF` by default after flashing).
+- **Diagnostic `sensor`s:** `PID State` (`disabled`, `off`, `idle`, `heating`, `failsafe`), `PID Flow Setpoint`, `PID Base Flow`, `PID P Term`, `PID I Term`.
+
+Additional MQTT tuning subtopics under `<topTopic>/set/<nodeId>/pid/`:
+`enable`, `mode`, `target`, `kp`, `ki`, `kd`, `curve_slope`, `curve_offset`, `min_flow`, `max_flow`, `deadband`, `follow_isense`, `sync_to_isense`.
+
+## REST API (`/api/v2/pid`)
+
+- `GET /api/v2/pid` — returns current configuration and live PID terms/state as JSON.
+- `POST /api/v2/pid` — updates any subset of fields, persists to LittleFS `/settings.ini`, and runs an immediate control step, e.g.:
+
+```bash
+curl -X POST http://<otgw-ip>/api/v2/pid \
+  -H 'Content-Type: application/json' \
+  -d '{"enabled":true,"target":19.5,"curve_slope":0.7,"curve_offset":20.0,"min_flow":22.0,"max_flow":45.0}'
+```
+
+## Defaults (tuned for modulating heat pump, e.g. Weheat Sparrow P60)
+
+| Setting | Default | Range |
+|---|---|---|
+| `PIDenabled` | `false` | `true` / `false` |
+| `PIDmode` | `heat` | `heat` / `off` |
+| `PIDtarget` | `19.0` °C | `12.0 .. 30.0` |
+| `PIDfollowisense` | `true` | `true` / `false` |
+| `PIDsynctoisense` | `false` | `true` / `false` |
+| `PIDcurveslope` | `0.70` | `0.0 .. 5.0` |
+| `PIDcurveoffset` | `20.0` °C | `10.0 .. 50.0` |
+| `PIDkp` | `10.0` | `0.0 .. 50.0` |
+| `PIDki` | `0.0020` | `0.0 .. 0.1` |
+| `PIDkd` | `0.0` | `0.0 .. 500.0` |
+| `PIDminflow` | `22.0` °C | `15.0 .. 70.0` |
+| `PIDmaxflow` | `45.0` °C | `20.0 .. 80.0` |
+| `PIDdeadband` | `0.15` °C | `0.0 .. 2.0` |
+| `PIDminonsec` | `600` s | `0 .. 3600` |
+| `PIDminoffsec` | `300` s | `0 .. 3600` |
+| `PIDsensortimeout` | `300` s | `60 .. 3600` |

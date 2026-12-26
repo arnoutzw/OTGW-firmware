@@ -212,6 +212,18 @@ static bool writeJsonIntKV(File& file, const __FlashStringHelper* key, int value
                        withComma ? "," : "") > 0;
 }
 
+static bool writeJsonFloatKV(File& file, const __FlashStringHelper* key, float value, uint8_t decimals, bool withComma)
+{
+  char num[16];
+  dtostrf(std::isfinite(value) ? value : 0.0f, 1, decimals, num);
+  const char *p = num;
+  while (*p == ' ') p++;
+  return file.printf_P(PSTR("  \"%S\": %s%s\n"),
+                       reinterpret_cast<PGM_P>(key),
+                       p,
+                       withComma ? "," : "") > 0;
+}
+
 //=======================================================================
 bool writeSettings(bool show)
 {
@@ -286,7 +298,23 @@ bool writeSettings(bool show)
   ok = writeJsonStringKV(file, F("WebhookURLoff"), settings.webhook.sURLoff, true) && ok;
   ok = writeJsonIntKV(file, F("WebhookTriggerBit"), settings.webhook.iTriggerBit, true) && ok;
   ok = writeJsonStringKV(file, F("WebhookPayload"), settings.webhook.sPayload, true) && ok;
-  ok = writeJsonStringKV(file, F("WebhookContentType"), settings.webhook.sContentType, false) && ok;
+  ok = writeJsonStringKV(file, F("WebhookContentType"), settings.webhook.sContentType, true) && ok;
+  ok = writeJsonBoolKV(file, F("PIDenabled"), settings.pid.bEnabled, true) && ok;
+  ok = writeJsonStringKV(file, F("PIDmode"), settings.pid.bModeHeat ? "heat" : "off", true) && ok;
+  ok = writeJsonBoolKV(file, F("PIDfollowisense"), settings.pid.bFollowIsense, true) && ok;
+  ok = writeJsonBoolKV(file, F("PIDsynctoisense"), settings.pid.bSyncToIsense, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDtarget"), settings.pid.fTargetTemp, 1, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDkp"), settings.pid.fKp, 2, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDki"), settings.pid.fKi, 4, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDkd"), settings.pid.fKd, 2, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDcurveslope"), settings.pid.fCurveSlope, 2, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDcurveoffset"), settings.pid.fCurveOffset, 1, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDminflow"), settings.pid.fMinFlowTemp, 1, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDmaxflow"), settings.pid.fMaxFlowTemp, 1, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDdeadband"), settings.pid.fDeadband, 2, true) && ok;
+  ok = writeJsonIntKV(file, F("PIDminonsec"), settings.pid.iMinOnSec, true) && ok;
+  ok = writeJsonIntKV(file, F("PIDminoffsec"), settings.pid.iMinOffSec, true) && ok;
+  ok = writeJsonIntKV(file, F("PIDsensortimeout"), settings.pid.iSensorTimeoutSec, false) && ok;
   ok = (file.print(F("}\n")) > 0) && ok;
   if (!ok) {
     DebugTln(F("\r\n[Settings] Error: one or more settings writes failed"));
@@ -715,6 +743,22 @@ void updateSetting(const char *field, const char *newValue)
       strcasecmp_P(field, PSTR("webhookpayload")) == 0)    strlcpy(settings.webhook.sPayload, newValue, sizeof(settings.webhook.sPayload));
   else if (strcasecmp_P(field, PSTR("WebhookContentType")) == 0 ||
       strcasecmp_P(field, PSTR("webhookcontenttype")) == 0) strlcpy(settings.webhook.sContentType, newValue, sizeof(settings.webhook.sContentType));
+  else if (strcasecmp_P(field, PSTR("PIDenabled")) == 0)       settings.pid.bEnabled = EVALBOOLEAN(newValue);
+  else if (strcasecmp_P(field, PSTR("PIDmode")) == 0)          settings.pid.bModeHeat = (strcasecmp_P(newValue, PSTR("off")) != 0 && strcmp_P(newValue, PSTR("0")) != 0 && strcasecmp_P(newValue, PSTR("false")) != 0);
+  else if (strcasecmp_P(field, PSTR("PIDfollowisense")) == 0)  settings.pid.bFollowIsense = EVALBOOLEAN(newValue);
+  else if (strcasecmp_P(field, PSTR("PIDsynctoisense")) == 0)  settings.pid.bSyncToIsense = EVALBOOLEAN(newValue);
+  else if (strcasecmp_P(field, PSTR("PIDtarget")) == 0)        settings.pid.fTargetTemp = PidController::clampf(atof(newValue), 12.0f, 30.0f);
+  else if (strcasecmp_P(field, PSTR("PIDkp")) == 0)            settings.pid.fKp = PidController::clampf(atof(newValue), 0.0f, 50.0f);
+  else if (strcasecmp_P(field, PSTR("PIDki")) == 0)            settings.pid.fKi = PidController::clampf(atof(newValue), 0.0f, 0.1f);
+  else if (strcasecmp_P(field, PSTR("PIDkd")) == 0)            settings.pid.fKd = PidController::clampf(atof(newValue), 0.0f, 500.0f);
+  else if (strcasecmp_P(field, PSTR("PIDcurveslope")) == 0)    settings.pid.fCurveSlope = PidController::clampf(atof(newValue), 0.0f, 5.0f);
+  else if (strcasecmp_P(field, PSTR("PIDcurveoffset")) == 0)   settings.pid.fCurveOffset = PidController::clampf(atof(newValue), 10.0f, 50.0f);
+  else if (strcasecmp_P(field, PSTR("PIDminflow")) == 0)       settings.pid.fMinFlowTemp = PidController::clampf(atof(newValue), 15.0f, 70.0f);
+  else if (strcasecmp_P(field, PSTR("PIDmaxflow")) == 0)       settings.pid.fMaxFlowTemp = PidController::clampf(atof(newValue), 20.0f, 80.0f);
+  else if (strcasecmp_P(field, PSTR("PIDdeadband")) == 0)      settings.pid.fDeadband = PidController::clampf(atof(newValue), 0.0f, 2.0f);
+  else if (strcasecmp_P(field, PSTR("PIDminonsec")) == 0)      settings.pid.iMinOnSec = (uint16_t)constrain(atoi(newValue), 0, 3600);
+  else if (strcasecmp_P(field, PSTR("PIDminoffsec")) == 0)     settings.pid.iMinOffSec = (uint16_t)constrain(atoi(newValue), 0, 3600);
+  else if (strcasecmp_P(field, PSTR("PIDsensortimeout")) == 0) settings.pid.iSensorTimeoutSec = (uint16_t)constrain(atoi(newValue), 60, 3600);
 
   // Side-effect checks — independent if's, multiple can fire
   if (strstr_P(field, PSTR("mqtt")) != NULL)        pendingSideEffects |= SIDE_EFFECT_MQTT; // defer MQTT restart to flushSettings()

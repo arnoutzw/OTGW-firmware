@@ -408,4 +408,8 @@ bool streamSelectDiscovery(PubSubClient &client,
                            uint8_t selectIdx,
                            HaDiscoveryContext &ctx);
 
+// Embedded PID thermostat discovery: climate + enable switch + diagnostic sensors (pseudo-ID 240)
+bool streamPidDiscovery(PubSubClient &client,
+                        HaDiscoveryContext &ctx);
+
 // end of MQTTstuff.h

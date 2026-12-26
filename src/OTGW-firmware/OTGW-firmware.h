@@ -519,6 +519,8 @@ struct WifiSection {              // settings.wifi — static IP (all empty = DH
   bool bForce11g     = false;    // force 802.11g PHY instead of 11n (TASK-1596: routers where 11n associates but passes no traffic)
 };
 
+#include "pidThermostatCore.h"
+
 struct OTGWSettings {
   // Device-level fields (universal device identity)
   char sHostname[41] = _HOSTNAME;
@@ -539,6 +541,7 @@ struct OTGWSettings {
   WebhookSection      webhook;
   UISection           ui;
   OTGWBootSection     otgw;
+  PidConfig           pid;
 };
 
 OTGWSettings settings;
@@ -629,6 +632,20 @@ byte      OTGWpictempid      = 242;
 // otgw-firmware/command_dropped sensor and the otgw-firmware/command_retry_exceeded
 // binary sensor. Must be queued in publishNonOTDiscoveryConfigs() like the others.
 byte      OTGWcmddropid      = 241;
+// Embedded weather-compensated PID thermostat discovery pseudo-ID: anchors the
+// PID climate entity, enable switch, and diagnostic sensors.
+byte      OTGWpidid          = 240;
+
+// Embedded PID thermostat — see pidThermostat.ino / pidThermostatCore.h.
+void initPidThermostat();
+void handlePidThermostat();
+void publishPidState(bool forceAll = false);
+void pidOnRoomTemp(float tempC, uint32_t nowMs);
+void pidOnOutsideTemp(float tempC, uint32_t nowMs);
+void pidOnSlaveStatus(uint8_t slaveStatus);
+void pidOnIsenseTrSet(float trSetC, uint32_t nowMs);
+void pidSetExternalTarget(float targetC);
+bool handlePidMQTTCommand(const char *subcmd, const char *payload);
 
 // Cumulative DHW water meter (TASK-1091) — see dhwWaterMeter.ino.
 extern float dhwWaterTotalL;
@@ -643,6 +660,7 @@ void publishDHWWaterMeter();
 //Now load Debug & network library
 #include "Debug.h"
 #include "networkStuff.h"
+void handlePidAPI(HTTPMethod method);
 
 
     // That's all folks...

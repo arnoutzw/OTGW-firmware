@@ -883,6 +883,12 @@ static const char kRouteWebhook[]    PROGMEM = "webhook";
 static const char kRouteDiscovery[]  PROGMEM = "discovery";
 static const char kRouteDebugDump[]  PROGMEM = "debug";
 static const char kRouteMqtt[]       PROGMEM = "mqtt";
+static const char kRoutePid[]        PROGMEM = "pid";
+
+static void handlePid(const char* words[], uint8_t wc, HTTPMethod method, const char* origURI) {
+  (void)words; (void)wc; (void)origURI;
+  handlePidAPI(method);
+}
 
 //=======================================================================
 // Poll rate limit on the two endpoints the web UI drives from 1-second
@@ -1028,6 +1034,7 @@ static const ApiRoute kV2Routes[] = {
   { kRouteDiscovery,  handleDiscovery },
   { kRouteDebugDump,  handleDebugDump },
   { kRouteMqtt,       handleMqtt },
+  { kRoutePid,        handlePid },
   { nullptr,          nullptr }  // sentinel
 };
 
@@ -1713,6 +1720,9 @@ static const char* const PROGMEM knownSettings[] = {
   "mqtttoptopic", "mqttuniqueid", "mqttuser",
   "ntpenable", "ntphostname", "ntpsendtime", "ntptimezone",
   "otgwcommandenable", "otgwcommands", "pictempsensor",
+  "pidcurveoffset", "pidcurveslope", "piddeadband", "pidenabled", "pidfollowisense",
+  "pidkd", "pidki", "pidkp", "pidmaxflow", "pidminflow", "pidminoffsec", "pidminonsec",
+  "pidmode", "pidsensortimeout", "pidsynctoisense", "pidtarget",
   "s0counterdebouncetime", "s0counterenabled", "s0counterinterval", "s0counterpin", "s0counterpulsekw",
   "ui_autodownloadlog", "ui_autoexport", "ui_autoscreenshot", "ui_autoscroll",
   "ui_capture", "ui_graphtimewindow", "ui_timestamps",

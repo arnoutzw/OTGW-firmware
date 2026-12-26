@@ -1854,6 +1854,7 @@ static void publishSlaveStatusState(uint8_t valueLB, const char *statusText)
     }
   }
   OTcurrentSystemState.SlaveStatus = valueLB;
+  pidOnSlaveStatus(valueLB);
   mqttForceNextSlaveStatusPublish = false;
   // Suppress MQTT discovery drip during this sub-topic fanout (TASK-342)
   // and arm post-burst cooldown on real sends (TASK-347).
@@ -2087,6 +2088,9 @@ void print_f88(float& value)
       // Literal id, not OT_DHWFlowRate: OpenThermMessageID is a dense enum and
       // its values do not equal the OpenTherm message ids.
       if (OTdata.id == 19) updateDHWWaterMeter(_value, millis());
+      if (OTdata.id == 16) pidOnIsenseTrSet(_value, millis());
+      if (OTdata.id == 24) pidOnRoomTemp(_value, millis());
+      if (OTdata.id == 27) pidOnOutsideTemp(_value, millis());
     }
   }
 }

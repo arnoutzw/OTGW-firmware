@@ -3307,3 +3307,175 @@ bool streamSelectDiscovery(PubSubClient &client, uint8_t selectIdx, HaDiscoveryC
   feedWatchDog();
   return true;
 }
+
+// ---------------------------------------------------------------------------
+// Embedded PID Thermostat Discovery (pseudo-ID 240):
+//   - climate : PID Thermostat (modes off/heat, instant target, iSense Tr)
+//   - switch  : PID Thermostat Enable (ON/OFF config switch)
+//   - sensors : PID State, PID Flow Setpoint, PID Base Flow, PID P Term, PID I Term
+// ---------------------------------------------------------------------------
+static bool streamPidClimateDiscovery(PubSubClient &client, HaDiscoveryContext &ctx)
+{
+  char topic[STREAM_TOPIC_MAX];
+  int n = snprintf_P(topic, sizeof(topic), PSTR("%s/climate/%s/pid_thermostat/config"),
+                     ctx.haPrefix, ctx.nodeId);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(topic)) return false;
+
+  auto compose = [&](MqttJsonWriter &w) -> bool {
+    if (!writeJsonOpen(w)) return false;
+    if (!writeJsonKV(w, kAvtyT, ctx.mqttPubTopic)) return false;
+    if (!writeJsonComma(w)) return false;
+    if (!writeDeviceBlock(w, ctx)) return false;
+    if (!writeJsonComma(w)) return false;
+
+    if (!w.writeProgmem(PSTR("\"name\":\"PID Thermostat\",\"uniq_id\":\""))) return false;
+    if (!w.writeRam(ctx.nodeId)) return false;
+    if (!w.writeProgmem(PSTR("-pid_thermostat\",\"modes\":[\"off\",\"heat\"],"))) return false;
+
+    if (!w.writeProgmem(PSTR("\"mode_stat_t\":\""))) return false;
+    if (!w.writeRam(ctx.mqttPubTopic)) return false;
+    if (!w.writeProgmem(PSTR("/pid/mode\",\"mode_cmd_t\":\""))) return false;
+    if (!w.writeRam(ctx.mqttSubTopic)) return false;
+    if (!w.writeProgmem(PSTR("/pid/mode\",\"action_topic\":\""))) return false;
+    if (!w.writeRam(ctx.mqttPubTopic)) return false;
+    if (!w.writeProgmem(PSTR("/pid/action\",\"curr_temp_t\":\""))) return false;
+    if (!w.writeRam(ctx.mqttPubTopic)) return false;
+    if (!w.writeProgmem(PSTR("/Tr\",\"temp_stat_t\":\""))) return false;
+    if (!w.writeRam(ctx.mqttPubTopic)) return false;
+    if (!w.writeProgmem(PSTR("/pid/target\",\"temp_cmd_t\":\""))) return false;
+    if (!w.writeRam(ctx.mqttSubTopic)) return false;
+    if (!w.writeProgmem(PSTR("/pid/target\",\"min_temp\":12,\"max_temp\":30,\"temp_step\":0.5,\"precision\":0.1,\"temp_unit\":\"C\",\"icon\":\"mdi:thermostat\","))) return false;
+
+    if (!writeOriginBlock(w, ctx)) return false;
+    return writeJsonClose(w);
+  };
+
+  MqttJsonWriter measure(MqttJsonWriter::MEASURE);
+  if (!compose(measure)) return false;
+  if (!beginDiscoveryPublish(client, topic, measure.byteCount)) return false;
+
+  MqttJsonWriter writer(MqttJsonWriter::WRITE);
+  if (!compose(writer) || !writer.ok) {
+    mqttDropLinkOnDesync(client);
+    return false;
+  }
+  if (!client.endPublish()) return false;
+  incPublishedTopicCount();
+  feedWatchDog();
+  return true;
+}
+
+static bool streamPidEnableSwitchDiscovery(PubSubClient &client, HaDiscoveryContext &ctx)
+{
+  char topic[STREAM_TOPIC_MAX];
+  int n = snprintf_P(topic, sizeof(topic), PSTR("%s/switch/%s/pid_enable/config"),
+                     ctx.haPrefix, ctx.nodeId);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(topic)) return false;
+
+  auto compose = [&](MqttJsonWriter &w) -> bool {
+    if (!writeJsonOpen(w)) return false;
+    if (!writeJsonKV(w, kAvtyT, ctx.mqttPubTopic)) return false;
+    if (!writeJsonComma(w)) return false;
+    if (!writeDeviceBlock(w, ctx)) return false;
+    if (!writeJsonComma(w)) return false;
+
+    if (!w.writeProgmem(PSTR("\"name\":\"PID Thermostat Enable\",\"uniq_id\":\""))) return false;
+    if (!w.writeRam(ctx.nodeId)) return false;
+    if (!w.writeProgmem(PSTR("-pid_enable\",\"stat_t\":\""))) return false;
+    if (!w.writeRam(ctx.mqttPubTopic)) return false;
+    if (!w.writeProgmem(PSTR("/pid/enable\",\"cmd_t\":\""))) return false;
+    if (!w.writeRam(ctx.mqttSubTopic)) return false;
+    if (!w.writeProgmem(PSTR("/pid/enable\",\"ent_cat\":\"config\",\"icon\":\"mdi:tune\","))) return false;
+
+    if (!writeOriginBlock(w, ctx)) return false;
+    return writeJsonClose(w);
+  };
+
+  MqttJsonWriter measure(MqttJsonWriter::MEASURE);
+  if (!compose(measure)) return false;
+  if (!beginDiscoveryPublish(client, topic, measure.byteCount)) return false;
+
+  MqttJsonWriter writer(MqttJsonWriter::WRITE);
+  if (!compose(writer) || !writer.ok) {
+    mqttDropLinkOnDesync(client);
+    return false;
+  }
+  if (!client.endPublish()) return false;
+  incPublishedTopicCount();
+  feedWatchDog();
+  return true;
+}
+
+static bool streamPidDiagSensorDiscovery(PubSubClient &client,
+                                         HaDiscoveryContext &ctx,
+                                         PGM_P slugP,
+                                         PGM_P nameP,
+                                         PGM_P subtopicP,
+                                         bool isTempC)
+{
+  char slug[20];
+  strlcpy_P(slug, slugP, sizeof(slug));
+
+  char topic[STREAM_TOPIC_MAX];
+  int n = snprintf_P(topic, sizeof(topic), PSTR("%s/sensor/%s/%s/config"),
+                     ctx.haPrefix, ctx.nodeId, slug);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(topic)) return false;
+
+  auto compose = [&](MqttJsonWriter &w) -> bool {
+    if (!writeJsonOpen(w)) return false;
+    if (!writeJsonKV(w, kAvtyT, ctx.mqttPubTopic)) return false;
+    if (!writeJsonComma(w)) return false;
+    if (!writeDeviceBlock(w, ctx)) return false;
+    if (!writeJsonComma(w)) return false;
+
+    if (!w.writeProgmem(PSTR("\"name\":\""))) return false;
+    if (!w.writeProgmem(nameP)) return false;
+    if (!w.writeProgmem(PSTR("\",\"uniq_id\":\""))) return false;
+    if (!w.writeRam(ctx.nodeId)) return false;
+    if (!w.writeChar('-')) return false;
+    if (!w.writeRam(slug)) return false;
+    if (!w.writeProgmem(PSTR("\",\"stat_t\":\""))) return false;
+    if (!w.writeRam(ctx.mqttPubTopic)) return false;
+    if (!w.writeChar('/')) return false;
+    if (!w.writeProgmem(subtopicP)) return false;
+    if (!w.writeProgmem(PSTR("\",\"ent_cat\":\"diagnostic\","))) return false;
+    if (isTempC) {
+      if (!w.writeProgmem(PSTR("\"dev_cla\":\"temperature\",\"unit_of_meas\":\"\xC2\xB0""C\",\"stat_cla\":\"measurement\",\"icon\":\"mdi:thermometer\","))) return false;
+    } else {
+      if (!w.writeProgmem(PSTR("\"icon\":\"mdi:state-machine\","))) return false;
+    }
+    if (!writeOriginBlock(w, ctx)) return false;
+    return writeJsonClose(w);
+  };
+
+  MqttJsonWriter measure(MqttJsonWriter::MEASURE);
+  if (!compose(measure)) return false;
+  if (!beginDiscoveryPublish(client, topic, measure.byteCount)) return false;
+
+  MqttJsonWriter writer(MqttJsonWriter::WRITE);
+  if (!compose(writer) || !writer.ok) {
+    mqttDropLinkOnDesync(client);
+    return false;
+  }
+  if (!client.endPublish()) return false;
+  incPublishedTopicCount();
+  feedWatchDog();
+  return true;
+}
+
+bool streamPidDiscovery(PubSubClient &client, HaDiscoveryContext &ctx)
+{
+  if (!client.connected()) return false;
+  if (!canPublishMQTT()) return false;
+  if (ESP.getFreeHeap() < STREAM_HEAP_MIN) return false;
+
+  bool allOk = true;
+  if (!streamPidClimateDiscovery(client, ctx))      allOk = false;
+  if (!streamPidEnableSwitchDiscovery(client, ctx)) allOk = false;
+  if (!streamPidDiagSensorDiscovery(client, ctx, PSTR("pid_state"),         PSTR("PID State"),         PSTR("pid/state"),         false)) allOk = false;
+  if (!streamPidDiagSensorDiscovery(client, ctx, PSTR("pid_flow_setpoint"), PSTR("PID Flow Setpoint"), PSTR("pid/flow_setpoint"), true))  allOk = false;
+  if (!streamPidDiagSensorDiscovery(client, ctx, PSTR("pid_base_flow"),     PSTR("PID Base Flow"),     PSTR("pid/base_flow"),     true))  allOk = false;
+  if (!streamPidDiagSensorDiscovery(client, ctx, PSTR("pid_p_term"),        PSTR("PID P Term"),        PSTR("pid/p_term"),        true))  allOk = false;
+  if (!streamPidDiagSensorDiscovery(client, ctx, PSTR("pid_i_term"),        PSTR("PID I Term"),        PSTR("pid/i_term"),        true))  allOk = false;
+  return allOk;
+}

@@ -777,6 +777,7 @@ void handleMQTTcallback(char* topic, byte* payload, unsigned int length) {
       // gates so every tracked value re-publishes as first-seen (ADR-088, supersedes ADR-073).
       // Paced by OT bus arrival, not a synchronous flood. Discovery is deliberately untouched.
       requestMQTTRepublishAll();
+      publishPidState(true);
     } else {
       DebugTf(PSTR("Home Assistant Status=[%s] and HA cycle status [%s]\r\n"), msgPayload, CBOOLEAN(bHAcycle)); 
     }
@@ -821,6 +822,15 @@ void handleMQTTcallback(char* topic, byte* payload, unsigned int length) {
       }
       MQTTDebugf(PSTR("%s"), topicToken);
       if (topicToken[0] != '\0') {
+        if (strcasecmp_P(topicToken, PSTR("pid")) == 0) {
+          char pidSubCmd[24] = "";
+          if (readMQTTTopicToken(topicCursor, pidSubCmd, sizeof(pidSubCmd)) && pidSubCmd[0] != '\0') {
+            if (!handlePidMQTTCommand(pidSubCmd, msgPayload)) {
+              DebugTf(PSTR("MQTT PID command [%s] = [%s] rejected\r\n"), pidSubCmd, msgPayload);
+            }
+          }
+          return;
+        }
         if (!isPICEnabled()) {
           DebugTf(PSTR("MQTT command [%s] dropped: no PIC detected\r\n"), topicToken);
           return;
@@ -1039,6 +1049,7 @@ void handleMQTT()
         publishAllPICsettings();
         publishCommandDroppedState();  // TASK-1431: replaces a retained ON left from before a reboot
         publishBoilerUnsupportedMsgids();  // TASK-686: republish the retained CSV so HA/dashboards see it after every reconnect.
+        publishPidState(true);
         clearBoilerUnsupportedDirty();
         DebugTf(PSTR("[HEAP] post-versioninfo: free=%u max_block=%u\r\n"), ESP.getFreeHeap(), ESP.getMaxFreeBlockSize());
       }
@@ -1667,6 +1678,7 @@ void publishNonOTDiscoveryConfigs()
   setMQTTConfigPending(OTGWpiccontrolsid);  // PIC controls: resetgateway button, GPIO/LED selects
   setMQTTConfigPending(OTGWconnstatusid);   // gateway_mode + otgw_connected binary-sensors (faux id 244)
   setMQTTConfigPending(OTGWcmddropid);      // command_dropped sensor + command_retry_exceeded binary-sensor (faux id 241)
+  setMQTTConfigPending(OTGWpidid);          // embedded PID thermostat climate + switch + diagnostics (faux id 240)
   dripDeviceInfoPending = true;
   MQTTDebugTln(F("MQTT discovery: non-OT configs queued; OT IDs will publish JIT"));
 }
@@ -1715,6 +1727,7 @@ void markAllMQTTConfigPending()
   // Discovery publishes unconditionally (like 248-250); the matching set-commands and
   // the data topics are PIC-gated at their source, so no isPICEnabled() gate here.
   setMQTTConfigPending(OTGWpiccontrolsid);
+  setMQTTConfigPending(OTGWpidid);
   dripDeviceInfoPending = true;
   MQTTDebugTln(F("MQTT discovery: all IDs marked pending for async drip publish"));
 }
@@ -1968,6 +1981,10 @@ bool doAutoConfigureMsgid(byte OTid, bool isFirst)
       feedWatchDog();
     }
     if (allOk) result = true;
+  }
+
+  if (OTid == OTGWpidid) {
+    if (streamPidDiscovery(MQTTclient, ctx)) result = true;
   }
 
   return result;

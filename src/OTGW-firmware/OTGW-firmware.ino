@@ -219,6 +219,7 @@ void setup() {
   if (!LittleFSmounted) sendMQTTData(F("otgw-firmware/error"), "LittleFS mount failed - running on defaults", false);
   initS0Count();        // init S0 counter
   initSensors();        // init DS18B20 (after MQ is up!)
+  initPidThermostat();  // init embedded PID thermostat (opt-in, off by default)
   // Clear the triple-reset portal counter: a successful setup() proves the device is healthy.
   // This prevents USB flash resets or stale RTC data from triggering the portal on next boot.
   clearWifiPortalResetState();
@@ -232,6 +233,7 @@ void setup() {
 void doTaskEvery1s(){
   //== do tasks ==
   handleOTGWqueue(); //just check if there are commands to retry
+  handlePidThermostat(); // weather-compensated PID thermostat loop (no-op when disabled)
   // Seconds since boot from the clock. A tick counter here missed the time
   // setup() spends waiting for WiFi and every skipped tick (TASK-1289).
   state.uptime.iSeconds = (uint32_t)(micros64() / 1000000ULL);
