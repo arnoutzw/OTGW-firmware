@@ -20,6 +20,12 @@ static uint32_t      g_pidLastMqttMs  = 0;
 
 static constexpr uint32_t PID_MQTT_HEARTBEAT_MS = 60000UL;
 
+// What was learned goes to flash at most this often, and only if it changed.
+static constexpr uint32_t PID_LEARN_SAVE_MS     = 21600000UL; // 6 h
+static uint32_t      g_pidLearnSavedMs     = 0;
+static float         g_pidSavedSlope       = 0.0f;
+static float         g_pidSavedOffset      = 0.0f;
+
 static void pidFormatFloat(float val, uint8_t decimals, char *buf, size_t bufSize)
 {
   if (!std::isfinite(val)) val = 0.0f;
@@ -106,8 +112,38 @@ void publishPidState(bool forceAll)
   sendMQTTData(F("pid/i_term"), num, false);
 }
 
+static void pidStoreLearned()
+{
+  char num[12];
+  g_pidLearnSavedMs = millis();
+  g_pidSavedSlope  = settings.pid.fLearnedSlope;
+  g_pidSavedOffset = settings.pid.fLearnedOffset;
+  pidFormatFloat(g_pidSavedSlope, 4, num, sizeof(num));
+  updateSetting("PIDlearnedslope", num);
+  pidFormatFloat(g_pidSavedOffset, 3, num, sizeof(num));
+  updateSetting("PIDlearnedoffset", num);
+}
+
+static void pidSaveLearned()
+{
+  if ((uint32_t)(millis() - g_pidLearnSavedMs) < PID_LEARN_SAVE_MS) return;
+  if (fabsf(settings.pid.fLearnedSlope - g_pidSavedSlope) < 0.005f
+      && fabsf(settings.pid.fLearnedOffset - g_pidSavedOffset) < 0.05f) return;
+  pidStoreLearned();
+}
+
+static void pidForgetLearned()
+{
+  settings.pid.fLearnedSlope = 0.0f;
+  settings.pid.fLearnedOffset = 0.0f;
+  pidStoreLearned();
+}
+
 void initPidThermostat()
 {
+  g_pidLearnSavedMs = millis();
+  g_pidSavedSlope  = settings.pid.fLearnedSlope;
+  g_pidSavedOffset = settings.pid.fLearnedOffset;
   g_pid = PidController();
   g_pidForceStep = false;
   g_pidLastMqttMs = 0;
@@ -129,6 +165,11 @@ void pidOnRoomTemp(float tempC, uint32_t nowMs)
 void pidOnOutsideTemp(float tempC, uint32_t nowMs)
 {
   g_pid.onOutsideTemp(tempC, nowMs);
+}
+
+void pidOnBoilerTemp(float tempC, uint32_t nowMs)
+{
+  g_pid.onBoilerTemp(tempC, nowMs);
 }
 
 void pidOnSlaveStatus(uint8_t slaveStatus)
@@ -179,6 +220,7 @@ void handlePidThermostat()
   if (res.action != PidAction::None) {
     pidApplyAction(res);
   }
+  pidSaveLearned();
   if (res.stateChanged || forced || res.action != PidAction::None) {
     publishPidState(true);
   } else {
@@ -222,8 +264,9 @@ bool handlePidMQTTCommand(const char *subcmd, const char *payload)
   if (strcasecmp_P(subcmd, PSTR("kp")) == 0)            { updateSetting("PIDkp", payload); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("ki")) == 0)            { updateSetting("PIDki", payload); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("kd")) == 0)            { updateSetting("PIDkd", payload); g_pidForceStep = true; return true; }
-  if (strcasecmp_P(subcmd, PSTR("curve_slope")) == 0)   { updateSetting("PIDcurveslope", payload); g_pidForceStep = true; return true; }
-  if (strcasecmp_P(subcmd, PSTR("curve_offset")) == 0)  { updateSetting("PIDcurveoffset", payload); g_pidForceStep = true; return true; }
+  if (strcasecmp_P(subcmd, PSTR("curve_slope")) == 0)   { updateSetting("PIDcurveslope", payload); pidForgetLearned(); g_pidForceStep = true; return true; }
+  if (strcasecmp_P(subcmd, PSTR("curve_offset")) == 0)  { updateSetting("PIDcurveoffset", payload); pidForgetLearned(); g_pidForceStep = true; return true; }
+  if (strcasecmp_P(subcmd, PSTR("learn")) == 0)         { updateSetting("PIDlearn", payload); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("min_flow")) == 0)      { updateSetting("PIDminflow", payload); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("max_flow")) == 0)      { updateSetting("PIDmaxflow", payload); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("deadband")) == 0)      { updateSetting("PIDdeadband", payload); g_pidForceStep = true; return true; }
@@ -238,9 +281,9 @@ void handlePidAPI(HTTPMethod method)
 {
   if (method == HTTP_GET) {
     const uint32_t now = millis();
-    char buf[704];
+    char buf[832];
     char fTarget[10], fRoom[10], fOut[10], fBase[10], fP[10], fI[10], fD[10], fFlow[10];
-    char fKp[10], fKi[10], fKd[10], fSlope[10], fOffset[10], fMin[10], fMax[10], fDb[10];
+    char fKp[10], fKi[10], fKd[10], fSlope[10], fOffset[10], fMin[10], fMax[10], fDb[10], fLSlope[12], fLOffset[12];
 
     pidFormatFloat(settings.pid.fTargetTemp,  1, fTarget, sizeof(fTarget));
     pidFormatFloat(g_pid.fRoomTemp,           2, fRoom,   sizeof(fRoom));
@@ -255,6 +298,8 @@ void handlePidAPI(HTTPMethod method)
     pidFormatFloat(settings.pid.fKd,          2, fKd,     sizeof(fKd));
     pidFormatFloat(settings.pid.fCurveSlope,  2, fSlope,  sizeof(fSlope));
     pidFormatFloat(settings.pid.fCurveOffset, 1, fOffset, sizeof(fOffset));
+    pidFormatFloat(settings.pid.fLearnedSlope,  3, fLSlope,  sizeof(fLSlope));
+    pidFormatFloat(settings.pid.fLearnedOffset, 2, fLOffset, sizeof(fLOffset));
     pidFormatFloat(settings.pid.fMinFlowTemp, 1, fMin,    sizeof(fMin));
     pidFormatFloat(settings.pid.fMaxFlowTemp, 1, fMax,    sizeof(fMax));
     pidFormatFloat(settings.pid.fDeadband,    2, fDb,     sizeof(fDb));
@@ -271,6 +316,7 @@ void handlePidAPI(HTTPMethod method)
            "\"follow_isense\":%s,\"sync_to_isense\":%s,"
            "\"kp\":%s,\"ki\":%s,\"kd\":%s,"
            "\"curve_slope\":%s,\"curve_offset\":%s,"
+           "\"learn\":%s,\"learning\":%s,\"learned_slope\":%s,\"learned_offset\":%s,"
            "\"min_flow\":%s,\"max_flow\":%s,\"deadband\":%s,"
            "\"min_on_s\":%u,\"min_off_s\":%u,\"sensor_timeout_s\":%u}}"),
       settings.pid.bEnabled ? "true" : "false",
@@ -284,7 +330,10 @@ void handlePidAPI(HTTPMethod method)
       g_pid.bControllingPic ? "true" : "false",
       settings.pid.bFollowIsense ? "true" : "false",
       settings.pid.bSyncToIsense ? "true" : "false",
-      fKp, fKi, fKd, fSlope, fOffset, fMin, fMax, fDb,
+      fKp, fKi, fKd, fSlope, fOffset,
+      settings.pid.bLearnCurve ? "true" : "false",
+      g_pid.bLearning ? "true" : "false",
+      fLSlope, fLOffset, fMin, fMax, fDb,
       (unsigned)settings.pid.iMinOnSec,
       (unsigned)settings.pid.iMinOffSec,
       (unsigned)settings.pid.iSensorTimeoutSec);
@@ -313,8 +362,10 @@ void handlePidAPI(HTTPMethod method)
     if (extractJsonField(body, F("kp"), val, sizeof(val)))               { updateSetting("PIDkp", val); updated = true; }
     if (extractJsonField(body, F("ki"), val, sizeof(val)))               { updateSetting("PIDki", val); updated = true; }
     if (extractJsonField(body, F("kd"), val, sizeof(val)))               { updateSetting("PIDkd", val); updated = true; }
-    if (extractJsonField(body, F("curve_slope"), val, sizeof(val)))      { updateSetting("PIDcurveslope", val); updated = true; }
-    if (extractJsonField(body, F("curve_offset"), val, sizeof(val)))     { updateSetting("PIDcurveoffset", val); updated = true; }
+    if (extractJsonField(body, F("curve_slope"), val, sizeof(val)))      { updateSetting("PIDcurveslope", val); pidForgetLearned(); updated = true; }
+    if (extractJsonField(body, F("curve_offset"), val, sizeof(val)))     { updateSetting("PIDcurveoffset", val); pidForgetLearned(); updated = true; }
+    if (extractJsonField(body, F("learn"), val, sizeof(val)))            { updateSetting("PIDlearn", val); updated = true; }
+    if (extractJsonField(body, F("forget_learned"), val, sizeof(val)) && EVALBOOLEAN(val)) { pidForgetLearned(); updated = true; }
     if (extractJsonField(body, F("min_flow"), val, sizeof(val)))         { updateSetting("PIDminflow", val); updated = true; }
     if (extractJsonField(body, F("max_flow"), val, sizeof(val)))         { updateSetting("PIDmaxflow", val); updated = true; }
     if (extractJsonField(body, F("deadband"), val, sizeof(val)))         { updateSetting("PIDdeadband", val); updated = true; }

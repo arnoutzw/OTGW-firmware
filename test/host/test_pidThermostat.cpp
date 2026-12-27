@@ -381,6 +381,124 @@ static void test_integral_drains_while_idle() {
   printf("test_integral_drains_while_idle passed\n");
 }
 
+// A winter in a simple house: weather, sun and a heat pump that starts five
+// minutes after the request, stays off for an hour after a stop and makes at
+// least minHeat kW.
+struct Winter { float slope, offset, at5, rms; };
+static Winter winter(float offset, float slope, bool learn, float minHeat, float cold, int days) {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.fKi = 0.0005f;
+  cfg.fCurveOffset = offset;
+  cfg.fCurveSlope = slope;
+  cfg.bLearnCurve = learn;
+  PidController pid;
+  uint32_t t = 4000000000UL;  // rolls over on the way
+  double room = 19.0, water = 25.0, sq = 0;
+  float seen[60];
+  for (float &s : seen) s = 19.0f;
+  bool pump = false;
+  long asked = -1, stopped = -100000, n = 0;
+  uint32_t rnd = 7;
+  float cloud = 0.5f, front = 0.0f;
+  for (long k = 0; k < days * 8640L; k++, t += 10000) {
+    if (k % 8640 == 0) {
+      rnd = rnd * 1103515245u + 12345u; cloud = ((rnd >> 16) & 1023) / 1023.0f;
+      rnd = rnd * 1103515245u + 12345u; front = 0.7f * front + (((rnd >> 16) & 1023) / 1023.0f - 0.5f) * 6.0f;
+    }
+    const float h = (k % 8640) / 360.0f;
+    const float out = 6.0f - cold + front + 3.0f * sinf((h - 9.0f) / 24.0f * 6.2832f);
+    const float gain = 0.25f + ((h > 8 && h < 16) ? 1.2f * cloud * sinf((h - 8.0f) / 8.0f * 3.1416f) : 0.0f);
+    pid.onRoomTemp(roundf(seen[k % 60] * 100.0f) / 100.0f, t);
+    seen[k % 60] = (float)room;
+    pid.onOutsideTemp(out, t);
+    pid.onBoilerTemp((float)water, t);
+    pid.onSlaveStatus(pump ? 0x02 : 0x00);
+    const float before = PidController::curveOffset(cfg) + PidController::curveSlope(cfg) * fmaxf(0.0f, 19.0f - out) + pid.fITerm;
+    pid.step(cfg, t);
+    if (pid.bLearning) assert(fabsf(pid.fBaseFlow + pid.fITerm - before) < 0.005f);  // learning moves nothing by itself
+    assert(PidController::curveSlope(cfg) >= 0.199f || !learn);
+    if (!pid.bHeating) asked = -1; else if (asked < 0) asked = k;
+    const bool on = asked >= 0 && k - asked >= 30 && k - stopped >= 360;
+    if (pump && !on) stopped = k;
+    pump = on;
+    const double least = room + minHeat / 0.15;
+    water += pump ? ((pid.fOutputFlow > least ? pid.fOutputFlow : least) - water) / 60.0 : (room - water) / 180.0;
+    const double q = 0.15 * (water - room) * (pump ? 1.0 : 0.5);
+    room += ((q > 0 ? q : 0) + gain - 0.0825 * (room - out)) / 360.0 / 19.2;
+    if (k > days * 4320L) { sq += (room - 19.0) * (room - 19.0); n++; }
+  }
+  Winter w;
+  w.slope = PidController::curveSlope(cfg);
+  w.offset = PidController::curveOffset(cfg);
+  w.at5 = w.offset + w.slope * 14.0f;
+  w.rms = (float)sqrt(sq / n);
+  if (!learn) assert(cfg.fLearnedSlope == 0.0f && cfg.fLearnedOffset == 0.0f);
+  assert(cfg.fCurveOffset == offset && cfg.fCurveSlope == slope);
+  return w;
+}
+
+// Whatever curve it starts with, it ends near the same one, also with a heat
+// pump that is often at its minimum, and the room is not worse off.
+static void test_learning_converges() {
+  const float cases[][2] = {{1.5f, 0.0f}, {0.0f, 0.0f}, {1.5f, 6.0f}};
+  for (const auto &c : cases) {
+    const Winter a = winter(20.0f, 0.7f, true, c[0], c[1], 120), b = winter(17.0f, 0.4f, true, c[0], c[1], 120),
+                 d = winter(24.0f, 1.0f, true, c[0], c[1], 120), off = winter(20.0f, 0.7f, false, c[0], c[1], 120);
+    printf("  minimum %.1f kW, %.0f colder: flow at 5 C outside %.1f %.1f %.1f, rms %.3f %.3f %.3f (off %.3f)\n",
+           c[0], c[1], a.at5, b.at5, d.at5, a.rms, b.rms, d.rms, off.rms);
+    assert(fabsf(a.at5 - b.at5) < 2.0f && fabsf(a.at5 - d.at5) < 2.0f);
+    assert(a.rms < off.rms + 0.02f && b.rms < off.rms + 0.02f && d.rms < off.rms + 0.02f);
+  }
+  printf("test_learning_converges passed\n");
+}
+
+// When the integral says nothing about the curve, nothing is learned.
+static void test_learning_waits() {
+  uint32_t t = 0;
+  auto run = [&](PidConfig &cfg, PidController &pid, float room, float out, bool hasOut, float water, uint8_t status, int steps) {
+    for (int k = 0; k < steps; k++, t += 10000) {
+      pid.onRoomTemp(room, t);
+      if (hasOut) pid.onOutsideTemp(out, t);
+      if (water > 0) pid.onBoilerTemp(water, t);
+      pid.onSlaveStatus(status);
+      pid.step(cfg, t);
+    }
+  };
+  // room, outside known, water, status, integral, steps, learns
+  struct Case { float room; bool out; float water; uint8_t status; float i; int steps; bool learns; } cases[] = {
+    {18.90f, true, 28.0f, 0x02, 3.0f, 600, true},    // settled run
+    {18.90f, true, 28.0f, 0x02, 3.0f, 300, false},   // not long enough
+    {18.50f, true, 28.0f, 0x02, 3.0f, 600, false},   // room still far away
+    {18.90f, false, 28.0f, 0x02, 3.0f, 600, false},  // outside temperature unknown
+    {18.90f, true, 0.0f, 0x02, 3.0f, 600, false},    // water temperature unknown
+    {18.90f, true, 28.0f, 0x06, 3.0f, 600, false},   // hot water
+    {18.90f, true, 28.0f, 0x00, 3.0f, 600, false},   // boiler does not follow
+    {18.95f, true, 40.0f, 0x02, -3.0f, 600, false},  // at its minimum: water warmer than asked
+    {18.95f, true, 25.0f, 0x02, -3.0f, 600, true},
+  };
+  for (const Case &c : cases) {
+    PidConfig cfg;
+    cfg.bEnabled = true;
+    cfg.fKi = 0.0f;
+    cfg.bLearnCurve = true;
+    PidController pid;
+    t += 100000000UL;
+    run(cfg, pid, 18.7f, 5.0f, c.out, c.water, c.status, 1);
+    assert(pid.bHeating);
+    pid.fITerm = c.i;
+    run(cfg, pid, c.room, 5.0f, c.out, c.water, c.status, c.steps);
+    assert((fabsf(cfg.fLearnedOffset) > 0.001f) == c.learns);
+    assert(pid.bLearning == c.learns);
+    // Switched off, the learned part does not count and stays as it was.
+    const float kept = cfg.fLearnedOffset;
+    cfg.bLearnCurve = false;
+    run(cfg, pid, c.room, 5.0f, true, c.water, c.status, 100);
+    assert(cfg.fLearnedOffset == kept && !pid.bLearning && approx(pid.fBaseFlow, 29.8f));
+  }
+  printf("test_learning_waits passed\n");
+}
+
 int main() {
   test_disabled_by_default();
   test_failsafe_without_room_temp();
@@ -396,6 +514,8 @@ int main() {
   test_integral_holds_while_boiler_does_not_follow();
   test_millis_rollover();
   test_integral_drains_while_idle();
+  test_learning_waits();
+  test_learning_converges();
   printf("ALL PID THERMOSTAT TESTS PASSED!\n");
   return 0;
 }

@@ -642,6 +642,7 @@ void handlePidThermostat();
 void publishPidState(bool forceAll = false);
 void pidOnRoomTemp(float tempC, uint32_t nowMs);
 void pidOnOutsideTemp(float tempC, uint32_t nowMs);
+void pidOnBoilerTemp(float tempC, uint32_t nowMs);
 void pidOnSlaveStatus(uint8_t slaveStatus);
 void pidOnIsenseTrSet(float trSetC, uint32_t nowMs);
 void pidSetExternalTarget(float targetC);

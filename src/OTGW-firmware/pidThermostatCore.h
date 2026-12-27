@@ -55,6 +55,23 @@ static constexpr float    PID_FLOW_SLEW_C_PER_S        = 1.0f / 60.0f; // flow s
 // heating curve.
 static constexpr float    PID_IDLE_DRAIN_MAX_C         = 0.5f;
 
+// Self-learning heating curve. In a settled run the integral is what the curve
+// lacks, so it moves gradually into the curve. The flow setpoint does not
+// change by that: what the curve gains, the integral loses.
+static constexpr float    PID_LEARN_TAU_S              = 172800.0f; // 48 h of settled heating
+static constexpr float    PID_LEARN_MAX_ERROR_C        = 0.3f;      // only with the room this close to target
+static constexpr uint32_t PID_LEARN_SETTLE_MS          = 3600000UL; // boiler heating without a break this long
+static constexpr uint32_t PID_FOLLOW_SETTLE_MS         = 1800000UL; // after this the water shows whether it follows
+static constexpr uint32_t PID_BOILER_TEMP_STALE_MS     = 300000UL;
+static constexpr float    PID_FOLLOW_SLACK_C           = 1.0f;      // warmer than asked by more: boiler at its minimum
+static constexpr float    PID_LEARN_IDLE_FLOOR_C       = -2.0f;     // overshoot after a run may take the integral here
+static constexpr float    PID_LEARN_SLOPE_MIN          = 0.2f;      // limits of the curve that learning can reach
+static constexpr float    PID_LEARN_SLOPE_MAX          = 1.5f;
+static constexpr float    PID_LEARN_OFFSET_MIN         = 15.0f;
+static constexpr float    PID_LEARN_OFFSET_MAX         = 35.0f;
+static constexpr float    PID_LEARN_MID_C              = 12.0f;     // usual target - outside, and its spread
+static constexpr float    PID_LEARN_SPREAD_C           = 8.0f;
+
 enum class PidAction : uint8_t {
   None = 0,     // No serial command needed on this tick
   Heat,         // Send CH=1 and CS=<flowSetpoint>
@@ -84,6 +101,9 @@ struct PidConfig {
   float    fMinFlowTemp      = 22.0f;   // Minimum CH flow setpoint when heating (°C)
   float    fMaxFlowTemp      = 45.0f;   // Maximum CH flow setpoint when heating (°C)
   float    fDeadband         = 0.15f;   // Room temp hysteresis half-band (°C)
+  bool     bLearnCurve       = false;   // Let the integral correct the curve; off = the two below are ignored
+  float    fLearnedSlope     = 0.0f;    // Learned correction on fCurveSlope
+  float    fLearnedOffset    = 0.0f;    // Learned correction on fCurveOffset (°C)
   uint16_t iMinOnSec         = 600;     // Min compressor/burner on time (s)
   uint16_t iMinOffSec        = 300;     // Min compressor/burner off time (s)
   uint16_t iSensorTimeoutSec = 300;     // Failsafe if no Tr frame for this many seconds
@@ -106,11 +126,16 @@ struct PidController {
   bool        bDhwActive       = false;
   bool        bBoilerChActive  = false;
   bool        bHasSlaveStatus  = false;
+  bool        bHasBoilerTemp   = false;
+  bool        bChRun           = false;  // Boiler heats the house, without hot water, since chRunSinceMs
+  bool        bFollows         = false;  // Its water was not warmer than asked, so the setpoint counts
+  bool        bLearning        = false;  // The integral moves into the curve at this moment
   bool        bAboveBand       = false;  // Room is above target + deadband since aboveBandSinceMs
 
   float       fRoomTemp        = 0.0f;
   float       fOutsideTemp     = PID_DEFAULT_OUTSIDE_TEMP_C;
   float       fLastIsenseTrSet = 0.0f;
+  float       fBoilerTemp      = 0.0f;
 
   float       fError           = 0.0f;
   float       fBaseFlow        = 0.0f;
@@ -129,6 +154,8 @@ struct PidController {
 
   uint32_t    lastRoomTempMs      = 0;
   uint32_t    lastOutsideTempMs   = 0;
+  uint32_t    lastBoilerTempMs    = 0;
+  uint32_t    chRunSinceMs        = 0;
   uint32_t    lastComputeMs       = 0;
   uint32_t    lastStateChangeMs   = 0;
   uint32_t    aboveBandSinceMs    = 0;
@@ -166,6 +193,53 @@ struct PidController {
     fOutsideTemp = tempC;
     bHasOutsideTemp = true;
     lastOutsideTempMs = nowMs;
+  }
+
+  void onBoilerTemp(float tempC, uint32_t nowMs) {
+    if (!std::isfinite(tempC) || tempC < 0.0f || tempC > 100.0f) return;
+    fBoilerTemp = tempC;
+    bHasBoilerTemp = true;
+    lastBoilerTempMs = nowMs;
+  }
+
+  // The curve in use: the settings, with what was learned when that is on.
+  static float curveSlope(const PidConfig &cfg) {
+    return cfg.bLearnCurve ? cfg.fCurveSlope + cfg.fLearnedSlope : cfg.fCurveSlope;
+  }
+  static float curveOffset(const PidConfig &cfg) {
+    return cfg.bLearnCurve ? cfg.fCurveOffset + cfg.fLearnedOffset : cfg.fCurveOffset;
+  }
+
+  // Whether the water follows the setpoint. A heat pump at its minimum makes
+  // it warmer than asked; then a lower setpoint changes nothing and the
+  // integral says nothing about the curve.
+  void watchBoiler(uint32_t nowMs) {
+    const bool run = bHeating && bBoilerChActive && !bDhwActive;
+    if (run && !bChRun) chRunSinceMs = nowMs;
+    bChRun = run;
+    if (!bHasBoilerTemp || (uint32_t)(nowMs - lastBoilerTempMs) > PID_BOILER_TEMP_STALE_MS) {
+      bFollows = false;
+    } else if (run && (uint32_t)(nowMs - chRunSinceMs) >= PID_FOLLOW_SETTLE_MS) {
+      bFollows = fBoilerTemp <= fSlewedFlow + PID_FOLLOW_SLACK_C;
+    }
+  }
+
+  // Moves a bit of the integral into the curve, divided over slope and offset
+  // by how far the weather is from usual. Together they give exactly what the
+  // integral loses, also at a limit of the curve.
+  void learnCurve(PidConfig &cfg, float deltaOut, float dtSec) {
+    const float move = fITerm * dtSec / PID_LEARN_TAU_S;
+    const float x = (deltaOut - PID_LEARN_MID_C) / PID_LEARN_SPREAD_C;
+    const float slope = clampf(cfg.fLearnedSlope + move * x / (1.0f + x * x) / PID_LEARN_SPREAD_C,
+                               PID_LEARN_SLOPE_MIN - cfg.fCurveSlope, PID_LEARN_SLOPE_MAX - cfg.fCurveSlope);
+    const float bySlope = (slope - cfg.fLearnedSlope) * deltaOut;
+    const float offset = clampf(cfg.fLearnedOffset + move - bySlope,
+                                PID_LEARN_OFFSET_MIN - cfg.fCurveOffset, PID_LEARN_OFFSET_MAX - cfg.fCurveOffset);
+    const float moved = bySlope + (offset - cfg.fLearnedOffset);
+    cfg.fLearnedSlope = slope;
+    cfg.fLearnedOffset = offset;
+    fBaseFlow += moved;
+    fITerm -= moved;
   }
 
   void onSlaveStatus(uint8_t slaveStatus) {
@@ -235,8 +309,10 @@ struct PidController {
   }
 
   // Periodic tick — safe to call every 1 s from doTaskEvery1s().
-  PidStepResult step(const PidConfig &cfg, uint32_t nowMs, bool forceImmediate = false) {
+  // Changes only the learned correction in cfg.
+  PidStepResult step(PidConfig &cfg, uint32_t nowMs, bool forceImmediate = false) {
     PidStepResult out;
+    bLearning = bLearning && cfg.bEnabled && cfg.bModeHeat && cfg.bLearnCurve && bHeating;
     const PidRunState prevRunState = runState;
 
     // 1. Disabled: release PIC control back to Remeha iSense if we held it.
@@ -321,7 +397,7 @@ struct PidController {
 
       const float outsideT = isOutsideTempFresh(nowMs) ? fOutsideTemp : PID_DEFAULT_OUTSIDE_TEMP_C;
       const float deltaOut = (cfg.fTargetTemp > outsideT) ? (cfg.fTargetTemp - outsideT) : 0.0f;
-      fBaseFlow = cfg.fCurveOffset + cfg.fCurveSlope * deltaOut;
+      fBaseFlow = curveOffset(cfg) + curveSlope(cfg) * deltaOut;
 
       fError = cfg.fTargetTemp - fRoomTemp;
       fPTerm = cfg.fKp * fError;
@@ -370,6 +446,8 @@ struct PidController {
         }
       }
 
+      watchBoiler(nowMs);
+
       // Tentative output before integral update (for conditional anti-windup).
       const float preIntegralFlow = fBaseFlow + fPTerm + fITerm + fDTerm;
       const bool satHigh = (preIntegralFlow >= maxFlow) && (fError > 0.0f);
@@ -379,15 +457,27 @@ struct PidController {
       const bool notFollowed = bHasSlaveStatus && !bBoilerChActive && (fError > 0.0f);
 
       // Overshoot after a stop counts too, or the integral only ever climbs from
-      // one run to the next. Idle time can undo a positive integral but never
-      // push it below zero.
+      // one run to the next. Idle time can undo a positive integral but does not
+      // push it below zero. Only while learning, and if the water followed the
+      // setpoint, it goes a little further: that is how a curve that is too
+      // high shows itself, because its runs are short.
+      const bool learn = cfg.bLearnCurve;
+      const float idleFloor = (learn && bFollows) ? PID_LEARN_IDLE_FLOOR_C : 0.0f;
       const bool idleAbove = !bHeating && (fError < 0.0f);
-      const bool idleHold  = idleAbove && (fITerm <= 0.0f || fError < -PID_IDLE_DRAIN_MAX_C);
+      const bool idleHold  = idleAbove && (fITerm <= idleFloor || fError < -PID_IDLE_DRAIN_MAX_C);
+      const bool atMinimum = learn && bHeating && !bFollows && (fError < 0.0f);
 
-      if (!bDhwActive && !satHigh && !satLow && !notFollowed && !idleHold) {
-        const float low = idleAbove ? 0.0f : -PID_INTEGRAL_CLAMP_C;
+      if (!bDhwActive && !satHigh && !satLow && !notFollowed && !idleHold && !atMinimum) {
+        const float low = idleAbove ? idleFloor : -PID_INTEGRAL_CLAMP_C;
         fITerm = clampf(fITerm + cfg.fKi * fError * dtSec, low, PID_INTEGRAL_CLAMP_C);
       }
+
+      bLearning = learn && bChRun && (uint32_t)(nowMs - chRunSinceMs) >= PID_LEARN_SETTLE_MS
+          && isOutsideTempFresh(nowMs) && fabsf(fError) <= PID_LEARN_MAX_ERROR_C
+          && preIntegralFlow > minFlow && preIntegralFlow < maxFlow
+          && bHasBoilerTemp && (uint32_t)(nowMs - lastBoilerTempMs) <= PID_BOILER_TEMP_STALE_MS
+          && (bFollows || fITerm > 0.0f);
+      if (bLearning) learnCurve(cfg, deltaOut, dtSec);
 
       if (bHeating) {
         const float rawFlow = fBaseFlow + fPTerm + fITerm + fDTerm;

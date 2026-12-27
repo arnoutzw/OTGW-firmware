@@ -309,6 +309,9 @@ bool writeSettings(bool show)
   ok = writeJsonFloatKV(file, F("PIDkd"), settings.pid.fKd, 2, true) && ok;
   ok = writeJsonFloatKV(file, F("PIDcurveslope"), settings.pid.fCurveSlope, 2, true) && ok;
   ok = writeJsonFloatKV(file, F("PIDcurveoffset"), settings.pid.fCurveOffset, 1, true) && ok;
+  ok = writeJsonBoolKV(file, F("PIDlearn"), settings.pid.bLearnCurve, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDlearnedslope"), settings.pid.fLearnedSlope, 4, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDlearnedoffset"), settings.pid.fLearnedOffset, 3, true) && ok;
   ok = writeJsonFloatKV(file, F("PIDminflow"), settings.pid.fMinFlowTemp, 1, true) && ok;
   ok = writeJsonFloatKV(file, F("PIDmaxflow"), settings.pid.fMaxFlowTemp, 1, true) && ok;
   ok = writeJsonFloatKV(file, F("PIDdeadband"), settings.pid.fDeadband, 2, true) && ok;
@@ -753,6 +756,9 @@ void updateSetting(const char *field, const char *newValue)
   else if (strcasecmp_P(field, PSTR("PIDkd")) == 0)            settings.pid.fKd = PidController::clampf(atof(newValue), 0.0f, 500.0f);
   else if (strcasecmp_P(field, PSTR("PIDcurveslope")) == 0)    settings.pid.fCurveSlope = PidController::clampf(atof(newValue), 0.0f, 5.0f);
   else if (strcasecmp_P(field, PSTR("PIDcurveoffset")) == 0)   settings.pid.fCurveOffset = PidController::clampf(atof(newValue), 10.0f, 50.0f);
+  else if (strcasecmp_P(field, PSTR("PIDlearn")) == 0)         settings.pid.bLearnCurve = EVALBOOLEAN(newValue);
+  else if (strcasecmp_P(field, PSTR("PIDlearnedslope")) == 0)  settings.pid.fLearnedSlope = PidController::clampf(atof(newValue), -5.0f, 1.5f);
+  else if (strcasecmp_P(field, PSTR("PIDlearnedoffset")) == 0) settings.pid.fLearnedOffset = PidController::clampf(atof(newValue), -35.0f, 25.0f);
   else if (strcasecmp_P(field, PSTR("PIDminflow")) == 0)       settings.pid.fMinFlowTemp = PidController::clampf(atof(newValue), 15.0f, 70.0f);
   else if (strcasecmp_P(field, PSTR("PIDmaxflow")) == 0)       settings.pid.fMaxFlowTemp = PidController::clampf(atof(newValue), 20.0f, 80.0f);
   else if (strcasecmp_P(field, PSTR("PIDdeadband")) == 0)      settings.pid.fDeadband = PidController::clampf(atof(newValue), 0.0f, 2.0f);

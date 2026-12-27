@@ -24,6 +24,11 @@ On PIC `gateway 6.x`, changing a remote override on a Remeha iSense (`TStatISens
 
 - **Weather-compensated base curve:** `baseFlow = curveOffset + curveSlope * max(0, target - Toutside)` (falls back to `10.0 °C` if `Toutside` is unavailable/stale > 30 min).
 - **PID trim:** proportional (`Kp * error`), anti-windup integral (`Ki * integral(error)`, clamped `±10 °C`, frozen during DHW draws, output saturation and while the boiler does not follow the heat demand; while idle it drains towards zero as long as the room is at most 0.5 °C above target), and EMA-filtered derivative on measurement (`Kd`, default `0.0`).
+- **Self-learning curve (`learn`, off by default):** in a settled run the integral is what the curve lacks, so it moves gradually (time constant 48 h of settled heating) into a learned correction on `curveSlope` and `curveOffset`. The flow setpoint does not change by that. The two settings themselves stay as they are.
+  - It learns only after an hour of heating without a break or hot water, with the room within 0.3 °C of the target, known outside and boiler water temperatures (`MsgID 27`, `25`) and the setpoint between its limits.
+  - Water more than 1 °C warmer than asked means the boiler is at its minimum; then the integral does not go down and nothing negative is learned. If the water did follow, overshoot after a run may take the integral to `-2 °C`, which is how a curve that is too high comes down.
+  - The learned curve stays within a slope of 0.2 to 1.5 and an offset of 15 to 35 °C. It is saved at most every 6 hours, so a restart can lose the last few hours.
+  - Setting `curve_slope` or `curve_offset`, or sending `forget_learned`, clears it. With `learn` off it is kept but not used.
 - **Heat-pump compressor protection:** hysteresis deadband (`±0.15 °C` default), minimum on-time (`600 s` default), and minimum off-time (`300 s` default). Heating stops only after the room has been above the deadband for 5 minutes, the flow setpoint moves at most 1 °C per minute within a run, and a takeover while the boiler already heats keeps it running.
 
 ## Home Assistant MQTT Auto-Discovery
@@ -35,7 +40,7 @@ Announced automatically under the existing OTGW device:
 - **Diagnostic `sensor`s:** `PID State` (`disabled`, `off`, `idle`, `heating`, `failsafe`), `PID Flow Setpoint`, `PID Base Flow`, `PID P Term`, `PID I Term`.
 
 Additional MQTT tuning subtopics under `<topTopic>/set/<nodeId>/pid/`:
-`enable`, `mode`, `target`, `kp`, `ki`, `kd`, `curve_slope`, `curve_offset`, `min_flow`, `max_flow`, `deadband`, `follow_isense`, `sync_to_isense`.
+`enable`, `mode`, `target`, `kp`, `ki`, `kd`, `curve_slope`, `curve_offset`, `learn`, `min_flow`, `max_flow`, `deadband`, `follow_isense`, `sync_to_isense`.
 
 ## REST API (`/api/v2/pid`)
 
@@ -59,6 +64,9 @@ curl -X POST http://<otgw-ip>/api/v2/pid \
 | `PIDsynctoisense` | `false` | `true` / `false` |
 | `PIDcurveslope` | `0.70` | `0.0 .. 5.0` |
 | `PIDcurveoffset` | `20.0` °C | `10.0 .. 50.0` |
+| `PIDlearn` | `false` | `true` / `false` |
+| `PIDlearnedslope` | `0.0` | written by the gateway |
+| `PIDlearnedoffset` | `0.0` °C | written by the gateway |
 | `PIDkp` | `10.0` | `0.0 .. 50.0` |
 | `PIDki` | `0.0020` | `0.0 .. 0.1` |
 | `PIDkd` | `0.0` | `0.0 .. 500.0` |

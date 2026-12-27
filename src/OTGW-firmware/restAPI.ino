@@ -1721,7 +1721,7 @@ static const char* const PROGMEM knownSettings[] = {
   "ntpenable", "ntphostname", "ntpsendtime", "ntptimezone",
   "otgwcommandenable", "otgwcommands", "pictempsensor",
   "pidcurveoffset", "pidcurveslope", "piddeadband", "pidenabled", "pidfollowisense",
-  "pidkd", "pidki", "pidkp", "pidmaxflow", "pidminflow", "pidminoffsec", "pidminonsec",
+  "pidkd", "pidki", "pidkp", "pidlearn", "pidlearnedoffset", "pidlearnedslope", "pidmaxflow", "pidminflow", "pidminoffsec", "pidminonsec",
   "pidmode", "pidsensortimeout", "pidsynctoisense", "pidtarget",
   "s0counterdebouncetime", "s0counterenabled", "s0counterinterval", "s0counterpin", "s0counterpulsekw",
   "ui_autodownloadlog", "ui_autoexport", "ui_autoscreenshot", "ui_autoscroll",

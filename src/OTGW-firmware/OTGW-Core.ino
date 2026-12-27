@@ -2090,6 +2090,7 @@ void print_f88(float& value)
       if (OTdata.id == 19) updateDHWWaterMeter(_value, millis());
       if (OTdata.id == 16) pidOnIsenseTrSet(_value, millis());
       if (OTdata.id == 24) pidOnRoomTemp(_value, millis());
+      if (OTdata.id == 25) pidOnBoilerTemp(_value, millis());
       if (OTdata.id == 27) pidOnOutsideTemp(_value, millis());
     }
   }
