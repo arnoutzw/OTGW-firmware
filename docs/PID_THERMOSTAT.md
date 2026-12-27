@@ -23,7 +23,7 @@ On PIC `gateway 6.x`, changing a remote override on a Remeha iSense (`TStatISens
 ## Control Loop
 
 - **Weather-compensated base curve:** `baseFlow = curveOffset + curveSlope * max(0, target - Toutside)` (falls back to `10.0 °C` if `Toutside` is unavailable/stale > 30 min).
-- **PID trim:** proportional (`Kp * error`), anti-windup integral (`Ki * integral(error)`, clamped `±10 °C`, frozen during DHW draws, output saturation and while the boiler does not follow the heat demand), and EMA-filtered derivative on measurement (`Kd`, default `0.0`).
+- **PID trim:** proportional (`Kp * error`), anti-windup integral (`Ki * integral(error)`, clamped `±10 °C`, frozen during DHW draws, output saturation and while the boiler does not follow the heat demand; while idle it drains towards zero as long as the room is at most 0.5 °C above target), and EMA-filtered derivative on measurement (`Kd`, default `0.0`).
 - **Heat-pump compressor protection:** hysteresis deadband (`±0.15 °C` default), minimum on-time (`600 s` default), and minimum off-time (`300 s` default). Heating stops only after the room has been above the deadband for 5 minutes, the flow setpoint moves at most 1 °C per minute within a run, and a takeover while the boiler already heats keeps it running.
 
 ## Home Assistant MQTT Auto-Discovery

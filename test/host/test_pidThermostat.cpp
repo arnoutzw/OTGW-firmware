@@ -332,6 +332,55 @@ static void test_integral_holds_while_boiler_does_not_follow() {
   assert(pid.fITerm > 0.1f);
 }
 
+// After a stop the overshoot takes the integral down again, but never below
+// zero, and not when the room is far above target (setback, sun).
+static void test_integral_drains_while_idle() {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.fTargetTemp = 19.0f;
+  cfg.fKi = 0.002f;
+  PidController pid;
+  uint32_t t = 1000;
+  auto run = [&](float room, int steps) {
+    for (int k = 0; k < steps; k++, t += 10000) {
+      pid.onRoomTemp(room, t);
+      pid.onOutsideTemp(8.0f, t);
+      pid.step(cfg, t);
+    }
+  };
+  // Heating, with the boiler following: builds up.
+  pid.onSlaveStatus(0x02);
+  run(18.8f, 360);
+  assert(pid.bHeating);
+  assert(approx(pid.fITerm, 1.44f));
+  // Above the band: stops after five minutes, then drains at the same pace.
+  run(19.2f, 62);
+  assert(!pid.bHeating);
+  pid.onSlaveStatus(0x00);
+  const float stopped = pid.fITerm;
+  run(19.2f, 90);
+  assert(approx(pid.fITerm, stopped - 0.36f, 0.02f));
+  // Hot water in between: paused.
+  const float before = pid.fITerm;
+  pid.onSlaveStatus(0x04);
+  run(19.2f, 90);
+  assert(pid.fITerm == before);
+  pid.onSlaveStatus(0x00);
+  // A target one degree lower: paused.
+  cfg.fTargetTemp = 18.0f;
+  run(19.2f, 90);
+  assert(pid.fITerm == before);
+  cfg.fTargetTemp = 19.0f;
+  // Long overshoot: ends at zero, not below.
+  run(19.3f, 2000);
+  assert(pid.fITerm == 0.0f);
+  // A negative integral from a run is left alone while idle.
+  pid.fITerm = -2.0f;
+  run(19.3f, 90);
+  assert(pid.fITerm == -2.0f);
+  printf("test_integral_drains_while_idle passed\n");
+}
+
 int main() {
   test_disabled_by_default();
   test_failsafe_without_room_temp();
@@ -346,6 +395,7 @@ int main() {
   test_takeover_keeps_running_boiler_on();
   test_integral_holds_while_boiler_does_not_follow();
   test_millis_rollover();
+  test_integral_drains_while_idle();
   printf("ALL PID THERMOSTAT TESTS PASSED!\n");
   return 0;
 }

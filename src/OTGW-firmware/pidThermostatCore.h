@@ -50,6 +50,11 @@ static constexpr uint32_t PID_ISENSE_SYNC_SUPPRESS_MS  = 95000UL;   // covers 2x
 static constexpr uint32_t PID_STOP_CONFIRM_MS          = 300000UL;  // room above the band this long before CH=0
 static constexpr float    PID_FLOW_SLEW_C_PER_S        = 1.0f / 60.0f; // flow setpoint moves at most 1 °C per minute
 
+// While idle the integral drains if the room is above target, but only up to
+// this far above it: a lowered target or strong sun says nothing about the
+// heating curve.
+static constexpr float    PID_IDLE_DRAIN_MAX_C         = 0.5f;
+
 enum class PidAction : uint8_t {
   None = 0,     // No serial command needed on this tick
   Heat,         // Send CH=1 and CS=<flowSetpoint>
@@ -368,13 +373,20 @@ struct PidController {
       // Tentative output before integral update (for conditional anti-windup).
       const float preIntegralFlow = fBaseFlow + fPTerm + fITerm + fDTerm;
       const bool satHigh = (preIntegralFlow >= maxFlow) && (fError > 0.0f);
-      const bool satLow  = (!bHeating || preIntegralFlow <= minFlow) && (fError < 0.0f);
+      const bool satLow  = bHeating && (preIntegralFlow <= minFlow) && (fError < 0.0f);
 
       // Demand that the boiler does not follow must not wind up the integral.
       const bool notFollowed = bHasSlaveStatus && !bBoilerChActive && (fError > 0.0f);
 
-      if (!bDhwActive && !satHigh && !satLow && !notFollowed) {
-        fITerm = clampf(fITerm + cfg.fKi * fError * dtSec, -PID_INTEGRAL_CLAMP_C, PID_INTEGRAL_CLAMP_C);
+      // Overshoot after a stop counts too, or the integral only ever climbs from
+      // one run to the next. Idle time can undo a positive integral but never
+      // push it below zero.
+      const bool idleAbove = !bHeating && (fError < 0.0f);
+      const bool idleHold  = idleAbove && (fITerm <= 0.0f || fError < -PID_IDLE_DRAIN_MAX_C);
+
+      if (!bDhwActive && !satHigh && !satLow && !notFollowed && !idleHold) {
+        const float low = idleAbove ? 0.0f : -PID_INTEGRAL_CLAMP_C;
+        fITerm = clampf(fITerm + cfg.fKi * fError * dtSec, low, PID_INTEGRAL_CLAMP_C);
       }
 
       if (bHeating) {
