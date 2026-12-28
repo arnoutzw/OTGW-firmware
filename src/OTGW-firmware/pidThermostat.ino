@@ -266,6 +266,7 @@ bool handlePidMQTTCommand(const char *subcmd, const char *payload)
   if (strcasecmp_P(subcmd, PSTR("kd")) == 0)            { updateSetting("PIDkd", payload); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("curve_slope")) == 0)   { updateSetting("PIDcurveslope", payload); pidForgetLearned(); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("curve_offset")) == 0)  { updateSetting("PIDcurveoffset", payload); pidForgetLearned(); g_pidForceStep = true; return true; }
+  if (strcasecmp_P(subcmd, PSTR("continuous")) == 0)    { updateSetting("PIDcontinuous", payload); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("learn")) == 0)         { updateSetting("PIDlearn", payload); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("min_flow")) == 0)      { updateSetting("PIDminflow", payload); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("max_flow")) == 0)      { updateSetting("PIDmaxflow", payload); g_pidForceStep = true; return true; }
@@ -281,7 +282,7 @@ void handlePidAPI(HTTPMethod method)
 {
   if (method == HTTP_GET) {
     const uint32_t now = millis();
-    char buf[864];
+    char buf[896];
     char fTarget[10], fRoom[10], fOut[10], fBase[10], fP[10], fI[10], fD[10], fFlow[10];
     char fKp[10], fKi[10], fKd[10], fSlope[10], fOffset[10], fMin[10], fMax[10], fDb[10], fLSlope[12], fLOffset[12];
 
@@ -316,7 +317,7 @@ void handlePidAPI(HTTPMethod method)
            "\"follow_isense\":%s,\"sync_to_isense\":%s,"
            "\"kp\":%s,\"ki\":%s,\"kd\":%s,"
            "\"curve_slope\":%s,\"curve_offset\":%s,"
-           "\"learn\":%s,\"learning\":%s,\"learned_slope\":%s,\"learned_offset\":%s,"
+           "\"continuous\":%s,\"learn\":%s,\"learning\":%s,\"learned_slope\":%s,\"learned_offset\":%s,"
            "\"min_flow\":%s,\"max_flow\":%s,\"deadband\":%s,"
            "\"min_on_s\":%u,\"min_off_s\":%u,\"sensor_timeout_s\":%u}}"),
       settings.pid.bEnabled ? "true" : "false",
@@ -332,6 +333,7 @@ void handlePidAPI(HTTPMethod method)
       settings.pid.bFollowIsense ? "true" : "false",
       settings.pid.bSyncToIsense ? "true" : "false",
       fKp, fKi, fKd, fSlope, fOffset,
+      settings.pid.bContinuous ? "true" : "false",
       settings.pid.bLearnCurve ? "true" : "false",
       g_pid.bLearning ? "true" : "false",
       fLSlope, fLOffset, fMin, fMax, fDb,
@@ -365,6 +367,7 @@ void handlePidAPI(HTTPMethod method)
     if (extractJsonField(body, F("kd"), val, sizeof(val)))               { updateSetting("PIDkd", val); updated = true; }
     if (extractJsonField(body, F("curve_slope"), val, sizeof(val)))      { updateSetting("PIDcurveslope", val); pidForgetLearned(); updated = true; }
     if (extractJsonField(body, F("curve_offset"), val, sizeof(val)))     { updateSetting("PIDcurveoffset", val); pidForgetLearned(); updated = true; }
+    if (extractJsonField(body, F("continuous"), val, sizeof(val)))       { updateSetting("PIDcontinuous", val); updated = true; }
     if (extractJsonField(body, F("learn"), val, sizeof(val)))            { updateSetting("PIDlearn", val); updated = true; }
     if (extractJsonField(body, F("forget_learned"), val, sizeof(val)) && EVALBOOLEAN(val)) { pidForgetLearned(); updated = true; }
     if (extractJsonField(body, F("min_flow"), val, sizeof(val)))         { updateSetting("PIDminflow", val); updated = true; }

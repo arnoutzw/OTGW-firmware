@@ -536,6 +536,54 @@ static void test_learning_waits() {
   printf("test_learning_waits passed\n");
 }
 
+// With a continuous request a warm room lowers the water but never stops the
+// request, and the integral does not run away while the heat pump rests.
+static void test_continuous_request() {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.fTargetTemp = 20.0f;
+  cfg.fKp = 8.0f;
+  cfg.fDeadband = 1.0f;
+  PidController pid;
+  uint32_t t = 10000;
+  auto run = [&](float room, uint8_t status, int steps) {
+    PidStepResult r;
+    for (int k = 0; k < steps; k++, t += 10000) {
+      pid.onRoomTemp(room, t);
+      pid.onOutsideTemp(12.0f, t);
+      pid.onBoilerTemp(28.0f, t);
+      pid.onSlaveStatus(status);
+      r = pid.step(cfg, t);
+      if (cfg.bContinuous) assert(pid.runState == PidRunState::Heating && pid.fOutputFlow >= cfg.fMinFlowTemp);
+    }
+    return r;
+  };
+  run(20.05f, 0x00, 2);
+  assert(pid.runState == PidRunState::Idle);
+  cfg.bContinuous = true;                       // starts at once, also inside the dead band
+  PidStepResult r = run(20.05f, 0x00, 1);
+  assert(r.action == PidAction::Heat && r.chEnable && approx(r.flowSetpoint, 25.2f, 0.11f));
+  run(20.05f, 0x02, 360);
+  for (int learn = 0; learn < 2; learn++) {
+    cfg.bLearnCurve = learn;
+    run(20.3f, 0x00, 8640);                     // a day too warm with the heat pump at rest
+    assert(pid.fITerm >= PID_LEARN_IDLE_FLOOR_C - 0.01f);
+    run(22.5f, 0x00, 8640);                     // far too warm: minimum water, still asked for
+    assert(approx(pid.fOutputFlow, cfg.fMinFlowTemp));
+  }
+  run(19.5f, 0x00, 600);
+  assert(pid.fOutputFlow > 27.0f);
+  cfg.bModeHeat = false;                        // off is still off
+  pid.onRoomTemp(19.5f, t);
+  r = pid.step(cfg, t);
+  assert(r.action == PidAction::Idle && !r.chEnable);
+  cfg.bModeHeat = true;
+  run(19.5f, 0x02, 2);
+  r = pid.step(cfg, t + 400000);                // stale room temperature still hands over
+  assert(r.action == PidAction::Release);
+  printf("test_continuous_request passed\n");
+}
+
 int main() {
   test_disabled_by_default();
   test_failsafe_without_room_temp();
@@ -552,6 +600,7 @@ int main() {
   test_millis_rollover();
   test_integral_drains_while_idle();
   test_integral_holds_while_water_lags();
+  test_continuous_request();
   test_learning_waits();
   test_learning_converges();
   printf("ALL PID THERMOSTAT TESTS PASSED!\n");

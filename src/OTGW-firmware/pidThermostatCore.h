@@ -102,6 +102,7 @@ struct PidConfig {
   float    fMinFlowTemp      = 22.0f;   // Minimum CH flow setpoint when heating (°C)
   float    fMaxFlowTemp      = 45.0f;   // Maximum CH flow setpoint when heating (°C)
   float    fDeadband         = 0.15f;   // Room temp hysteresis half-band (°C)
+  bool     bContinuous       = false;   // Always ask for heat; the heat pump stops and starts by itself
   bool     bLearnCurve       = false;   // Let the integral correct the curve; off = the two below are ignored
   float    fLearnedSlope     = 0.0f;    // Learned correction on fCurveSlope
   float    fLearnedOffset    = 0.0f;    // Learned correction on fCurveOffset (°C)
@@ -441,7 +442,15 @@ struct PidController {
       bAboveBand = above;
       const bool stopConfirmed = above && (uint32_t)(nowMs - aboveBandSinceMs) >= PID_STOP_CONFIRM_MS;
 
-      if (bHeating) {
+      if (cfg.bContinuous) {
+        // No room hysteresis: the request stays on and only its temperature
+        // moves. The heat pump guards its own stops and starts.
+        if (!bHeating) {
+          bHeating = true;
+          lastStateChangeMs = nowMs;
+          bHasStateChange = true;
+        }
+      } else if (bHeating) {
         if (stopConfirmed && (!bHasStateChange || sinceChangeMs >= minOnMs)) {
           bHeating = false;
           lastStateChangeMs = nowMs;
@@ -475,7 +484,9 @@ struct PidController {
       // high shows itself, because its runs are short.
       const bool learn = cfg.bLearnCurve;
       const float idleFloor = (learn && bFollows) ? PID_LEARN_IDLE_FLOOR_C : 0.0f;
-      const bool idleAbove = !bHeating && (fError < 0.0f);
+      // With a continuous request the boiler rests while the request stays on.
+      const bool resting = !bHeating || (cfg.bContinuous && bHasSlaveStatus && !bBoilerChActive);
+      const bool idleAbove = resting && (fError < 0.0f);
       const bool idleHold  = idleAbove && (fITerm <= idleFloor || fError < -PID_IDLE_DRAIN_MAX_C);
       const bool atMinimum = learn && bHeating && !bFollows && (fError < 0.0f);
 
