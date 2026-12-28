@@ -112,6 +112,66 @@ void publishPidState(bool forceAll)
   sendMQTTData(F("pid/i_term"), num, false);
 }
 
+static NamedAnswer g_answers[] = {
+  {"power",      ThermostatAnswer(17,  true,  100.0f)},    // compressor, %
+  {"tank_temp",  ThermostatAnswer(29,  true,  100.0f)},    // hot water tank, as solar storage
+  {"ch_starts",  ThermostatAnswer(116, false, 65535.0f)},
+  {"dhw_starts", ThermostatAnswer(119, false, 65535.0f)},
+  {"ch_hours",   ThermostatAnswer(120, false, 65535.0f)},
+  {"dhw_hours",  ThermostatAnswer(123, false, 65535.0f)},
+};
+static bool g_pidTargetMirrored = false;  // The iSense got the target since the start
+
+// Shows the target of the PID on the iSense, as a temporary override.
+static void pidMirrorTarget()
+{
+  char num[10], cmd[16];
+  pidFormatFloat(settings.pid.fTargetTemp, 1, num, sizeof(num));
+  snprintf_P(cmd, sizeof(cmd), PSTR("TT=%s"), num);
+  addOTWGcmdtoqueue(cmd, static_cast<int>(strlen(cmd)), false, 0);
+}
+
+// What the iSense shows while the PID is in charge.
+static void pidUpdateThermostat()
+{
+  if (!isPICEnabled() || !isGatewayFirmware()) return;
+  const uint32_t now = millis();
+
+  // The PIC may have lost the override in a restart. The iSense would fall back
+  // to its own setting and the PID would take that for a turn of the dial.
+  if (!g_pidTargetMirrored && g_pid.bHasIsenseTrSet) {
+    g_pidTargetMirrored = true;
+    if (settings.pid.bEnabled && settings.pid.bSyncToIsense) {
+      g_pid.onExternalTargetSet(settings.pid, settings.pid.fTargetTemp, now);
+      pidMirrorTarget();
+    }
+  }
+
+  // At most one command per second. Forced into the queue: a waiting SR= for
+  // the date or another value must not be replaced.
+  char cmd[16];
+  for (NamedAnswer &a : g_answers) {
+    const ThermostatAnswer::Action action = a.answer.step(settings.pid.bEnabled, now);
+    if (action == ThermostatAnswer::Action::None) continue;
+    if (action == ThermostatAnswer::Action::Set) {
+      snprintf_P(cmd, sizeof(cmd), PSTR("SR=%u:%u,%u"), (unsigned)a.answer.iMsgId,
+                 (unsigned)(a.answer.iSent >> 8), (unsigned)(a.answer.iSent & 0xFF));
+    } else {
+      snprintf_P(cmd, sizeof(cmd), PSTR("CR=%u"), (unsigned)a.answer.iMsgId);
+    }
+    addOTWGcmdtoqueue(cmd, static_cast<int>(strlen(cmd)), true, 0);
+    break;
+  }
+}
+
+// A value for the thermostat by its name, from MQTT or REST.
+static bool pidAnswerValue(NamedAnswer &a, const char *text)
+{
+  char *endp = nullptr;
+  const float v = strtof(text, &endp);
+  return endp != text && a.answer.onValue(v, millis());
+}
+
 static void pidStoreLearned()
 {
   char num[12];
@@ -147,6 +207,7 @@ void initPidThermostat()
   g_pid = PidController();
   g_pidForceStep = false;
   g_pidLastMqttMs = 0;
+  g_pidTargetMirrored = false;
   DebugTf(PSTR("[PID] Initialized (enabled=%s, mode=%s, target=%.1f, slope=%.2f, offset=%.1f, Kp=%.2f, Ki=%.4f)\r\n"),
           CBOOLEAN(settings.pid.bEnabled),
           settings.pid.bModeHeat ? "heat" : "off",
@@ -202,9 +263,8 @@ void pidSetExternalTarget(float targetC)
 
   // Optional LCD mirror to Remeha iSense (off by default to avoid 42 s PIC clear blip).
   if (settings.pid.bSyncToIsense && isPICEnabled() && isGatewayFirmware()) {
-    char cmd[16];
-    snprintf_P(cmd, sizeof(cmd), PSTR("TT=%s"), num);
-    addOTWGcmdtoqueue(cmd, static_cast<int>(strlen(cmd)), false, 0);
+    pidMirrorTarget();
+    g_pidTargetMirrored = true;
   }
 
   g_pidForceStep = true;
@@ -221,6 +281,7 @@ void handlePidThermostat()
     pidApplyAction(res);
   }
   pidSaveLearned();
+  pidUpdateThermostat();
   if (res.stateChanged || forced || res.action != PidAction::None) {
     publishPidState(true);
   } else {
@@ -261,6 +322,9 @@ bool handlePidMQTTCommand(const char *subcmd, const char *payload)
     }
     return false;
   }
+  for (NamedAnswer &a : g_answers) {
+    if (strcasecmp(subcmd, a.name) == 0) return pidAnswerValue(a, payload);
+  }
   if (strcasecmp_P(subcmd, PSTR("kp")) == 0)            { updateSetting("PIDkp", payload); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("ki")) == 0)            { updateSetting("PIDki", payload); g_pidForceStep = true; return true; }
   if (strcasecmp_P(subcmd, PSTR("kd")) == 0)            { updateSetting("PIDkd", payload); g_pidForceStep = true; return true; }
@@ -277,72 +341,87 @@ bool handlePidMQTTCommand(const char *subcmd, const char *payload)
   return false;
 }
 
+// The state and settings as JSON. Apart from the handler below, so that its
+// large buffers are on the 4 KB stack only once, also after a POST.
+static void __attribute__((noinline)) pidSendStatus()
+{
+  const uint32_t now = millis();
+  char buf[1024];
+  char answers[128] = "";
+  for (const NamedAnswer &a : g_answers) {
+    char num[12];
+    pidFormatFloat(a.answer.value(), a.answer.bFixed ? 1 : 0, num, sizeof(num));
+    const size_t used = strlen(answers);
+    snprintf_P(answers + used, sizeof(answers) - used, PSTR("\"%s\":%s,"), a.name, num);
+  }
+  char fTarget[10], fRoom[10], fOut[10], fBase[10], fP[10], fI[10], fD[10], fFlow[10];
+  char fKp[10], fKi[10], fKd[10], fSlope[10], fOffset[10], fMin[10], fMax[10], fDb[10], fLSlope[12], fLOffset[12];
+
+  pidFormatFloat(settings.pid.fTargetTemp,  1, fTarget, sizeof(fTarget));
+  pidFormatFloat(g_pid.fRoomTemp,           2, fRoom,   sizeof(fRoom));
+  pidFormatFloat(g_pid.fOutsideTemp,        2, fOut,    sizeof(fOut));
+  pidFormatFloat(g_pid.fBaseFlow,           2, fBase,   sizeof(fBase));
+  pidFormatFloat(g_pid.fPTerm,              2, fP,      sizeof(fP));
+  pidFormatFloat(g_pid.fITerm,              2, fI,      sizeof(fI));
+  pidFormatFloat(g_pid.fDTerm,              2, fD,      sizeof(fD));
+  pidFormatFloat(g_pid.fOutputFlow,         1, fFlow,   sizeof(fFlow));
+  pidFormatFloat(settings.pid.fKp,          2, fKp,     sizeof(fKp));
+  pidFormatFloat(settings.pid.fKi,          4, fKi,     sizeof(fKi));
+  pidFormatFloat(settings.pid.fKd,          2, fKd,     sizeof(fKd));
+  pidFormatFloat(settings.pid.fCurveSlope,  2, fSlope,  sizeof(fSlope));
+  pidFormatFloat(settings.pid.fCurveOffset, 1, fOffset, sizeof(fOffset));
+  pidFormatFloat(settings.pid.fLearnedSlope,  3, fLSlope,  sizeof(fLSlope));
+  pidFormatFloat(settings.pid.fLearnedOffset, 2, fLOffset, sizeof(fLOffset));
+  pidFormatFloat(settings.pid.fMinFlowTemp, 1, fMin,    sizeof(fMin));
+  pidFormatFloat(settings.pid.fMaxFlowTemp, 1, fMax,    sizeof(fMax));
+  pidFormatFloat(settings.pid.fDeadband,    2, fDb,     sizeof(fDb));
+
+  const uint32_t roomAgeSec = g_pid.bHasRoomTemp ? ((uint32_t)(now - g_pid.lastRoomTempMs) / 1000UL) : 0;
+
+  snprintf_P(buf, sizeof(buf),
+    PSTR("{\"pid\":{"
+         "\"enabled\":%s,\"mode\":\"%s\",\"state\":\"%s\","
+         "\"target\":%s,\"room_temp\":%s,\"room_temp_fresh\":%s,\"room_temp_age_s\":%lu,"
+         "\"outside_temp\":%s,\"outside_temp_fresh\":%s,"
+         "\"base_flow\":%s,\"p_term\":%s,\"i_term\":%s,\"d_term\":%s,\"flow_setpoint\":%s,"
+         "\"heating\":%s,\"lagging\":%s,\"dhw_active\":%s,\"controlling_pic\":%s,"
+         "\"follow_isense\":%s,\"sync_to_isense\":%s,%s"
+         "\"kp\":%s,\"ki\":%s,\"kd\":%s,"
+         "\"curve_slope\":%s,\"curve_offset\":%s,"
+         "\"continuous\":%s,\"learn\":%s,\"learning\":%s,\"learned_slope\":%s,\"learned_offset\":%s,"
+         "\"min_flow\":%s,\"max_flow\":%s,\"deadband\":%s,"
+         "\"min_on_s\":%u,\"min_off_s\":%u,\"sensor_timeout_s\":%u}}"),
+    settings.pid.bEnabled ? "true" : "false",
+    settings.pid.bModeHeat ? "heat" : "off",
+    PidController::runStateToStr(g_pid.runState),
+    fTarget, fRoom, g_pid.isRoomTempFresh(settings.pid, now) ? "true" : "false", (unsigned long)roomAgeSec,
+    fOut, g_pid.isOutsideTempFresh(now) ? "true" : "false",
+    fBase, fP, fI, fD, fFlow,
+    g_pid.bHeating ? "true" : "false",
+    g_pid.bLags ? "true" : "false",
+    g_pid.bDhwActive ? "true" : "false",
+    g_pid.bControllingPic ? "true" : "false",
+    settings.pid.bFollowIsense ? "true" : "false",
+    settings.pid.bSyncToIsense ? "true" : "false",
+    answers,
+    fKp, fKi, fKd, fSlope, fOffset,
+    settings.pid.bContinuous ? "true" : "false",
+    settings.pid.bLearnCurve ? "true" : "false",
+    g_pid.bLearning ? "true" : "false",
+    fLSlope, fLOffset, fMin, fMax, fDb,
+    (unsigned)settings.pid.iMinOnSec,
+    (unsigned)settings.pid.iMinOffSec,
+    (unsigned)settings.pid.iSensorTimeoutSec);
+
+  sendCorsOriginHeader();
+  httpServer.send(200, F("application/json"), buf);
+}
+
 // REST endpoint: GET/POST /api/v2/pid
 void handlePidAPI(HTTPMethod method)
 {
   if (method == HTTP_GET) {
-    const uint32_t now = millis();
-    char buf[896];
-    char fTarget[10], fRoom[10], fOut[10], fBase[10], fP[10], fI[10], fD[10], fFlow[10];
-    char fKp[10], fKi[10], fKd[10], fSlope[10], fOffset[10], fMin[10], fMax[10], fDb[10], fLSlope[12], fLOffset[12];
-
-    pidFormatFloat(settings.pid.fTargetTemp,  1, fTarget, sizeof(fTarget));
-    pidFormatFloat(g_pid.fRoomTemp,           2, fRoom,   sizeof(fRoom));
-    pidFormatFloat(g_pid.fOutsideTemp,        2, fOut,    sizeof(fOut));
-    pidFormatFloat(g_pid.fBaseFlow,           2, fBase,   sizeof(fBase));
-    pidFormatFloat(g_pid.fPTerm,              2, fP,      sizeof(fP));
-    pidFormatFloat(g_pid.fITerm,              2, fI,      sizeof(fI));
-    pidFormatFloat(g_pid.fDTerm,              2, fD,      sizeof(fD));
-    pidFormatFloat(g_pid.fOutputFlow,         1, fFlow,   sizeof(fFlow));
-    pidFormatFloat(settings.pid.fKp,          2, fKp,     sizeof(fKp));
-    pidFormatFloat(settings.pid.fKi,          4, fKi,     sizeof(fKi));
-    pidFormatFloat(settings.pid.fKd,          2, fKd,     sizeof(fKd));
-    pidFormatFloat(settings.pid.fCurveSlope,  2, fSlope,  sizeof(fSlope));
-    pidFormatFloat(settings.pid.fCurveOffset, 1, fOffset, sizeof(fOffset));
-    pidFormatFloat(settings.pid.fLearnedSlope,  3, fLSlope,  sizeof(fLSlope));
-    pidFormatFloat(settings.pid.fLearnedOffset, 2, fLOffset, sizeof(fLOffset));
-    pidFormatFloat(settings.pid.fMinFlowTemp, 1, fMin,    sizeof(fMin));
-    pidFormatFloat(settings.pid.fMaxFlowTemp, 1, fMax,    sizeof(fMax));
-    pidFormatFloat(settings.pid.fDeadband,    2, fDb,     sizeof(fDb));
-
-    const uint32_t roomAgeSec = g_pid.bHasRoomTemp ? ((uint32_t)(now - g_pid.lastRoomTempMs) / 1000UL) : 0;
-
-    snprintf_P(buf, sizeof(buf),
-      PSTR("{\"pid\":{"
-           "\"enabled\":%s,\"mode\":\"%s\",\"state\":\"%s\","
-           "\"target\":%s,\"room_temp\":%s,\"room_temp_fresh\":%s,\"room_temp_age_s\":%lu,"
-           "\"outside_temp\":%s,\"outside_temp_fresh\":%s,"
-           "\"base_flow\":%s,\"p_term\":%s,\"i_term\":%s,\"d_term\":%s,\"flow_setpoint\":%s,"
-           "\"heating\":%s,\"lagging\":%s,\"dhw_active\":%s,\"controlling_pic\":%s,"
-           "\"follow_isense\":%s,\"sync_to_isense\":%s,"
-           "\"kp\":%s,\"ki\":%s,\"kd\":%s,"
-           "\"curve_slope\":%s,\"curve_offset\":%s,"
-           "\"continuous\":%s,\"learn\":%s,\"learning\":%s,\"learned_slope\":%s,\"learned_offset\":%s,"
-           "\"min_flow\":%s,\"max_flow\":%s,\"deadband\":%s,"
-           "\"min_on_s\":%u,\"min_off_s\":%u,\"sensor_timeout_s\":%u}}"),
-      settings.pid.bEnabled ? "true" : "false",
-      settings.pid.bModeHeat ? "heat" : "off",
-      PidController::runStateToStr(g_pid.runState),
-      fTarget, fRoom, g_pid.isRoomTempFresh(settings.pid, now) ? "true" : "false", (unsigned long)roomAgeSec,
-      fOut, g_pid.isOutsideTempFresh(now) ? "true" : "false",
-      fBase, fP, fI, fD, fFlow,
-      g_pid.bHeating ? "true" : "false",
-      g_pid.bLags ? "true" : "false",
-      g_pid.bDhwActive ? "true" : "false",
-      g_pid.bControllingPic ? "true" : "false",
-      settings.pid.bFollowIsense ? "true" : "false",
-      settings.pid.bSyncToIsense ? "true" : "false",
-      fKp, fKi, fKd, fSlope, fOffset,
-      settings.pid.bContinuous ? "true" : "false",
-      settings.pid.bLearnCurve ? "true" : "false",
-      g_pid.bLearning ? "true" : "false",
-      fLSlope, fLOffset, fMin, fMax, fDb,
-      (unsigned)settings.pid.iMinOnSec,
-      (unsigned)settings.pid.iMinOffSec,
-      (unsigned)settings.pid.iSensorTimeoutSec);
-
-    sendCorsOriginHeader();
-    httpServer.send(200, F("application/json"), buf);
+    pidSendStatus();
     return;
   }
 
@@ -361,6 +440,9 @@ void handlePidAPI(HTTPMethod method)
       char *endp = nullptr;
       float t = strtof(val, &endp);
       if (endp != val && std::isfinite(t)) { pidSetExternalTarget(t); updated = true; }
+    }
+    for (NamedAnswer &a : g_answers) {
+      if (extractJsonField(body, FPSTR(a.name), val, sizeof(val)) && pidAnswerValue(a, val)) updated = true;
     }
     if (extractJsonField(body, F("kp"), val, sizeof(val)))               { updateSetting("PIDkp", val); updated = true; }
     if (extractJsonField(body, F("ki"), val, sizeof(val)))               { updateSetting("PIDki", val); updated = true; }
@@ -386,7 +468,7 @@ void handlePidAPI(HTTPMethod method)
 
     g_pidForceStep = true;
     handlePidThermostat();
-    handlePidAPI(HTTP_GET);
+    pidSendStatus();
     return;
   }
 

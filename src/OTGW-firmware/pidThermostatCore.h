@@ -73,6 +73,62 @@ static constexpr float    PID_LEARN_OFFSET_MAX         = 35.0f;
 static constexpr float    PID_LEARN_MID_C              = 12.0f;     // usual target - outside, and its spread
 static constexpr float    PID_LEARN_SPREAD_C           = 8.0f;
 
+// Values on the thermostat that the heat pump does not give, such as its power,
+// hours and starts. Home Assistant supplies them and the PIC answers them to the
+// thermostat (SR=). The PIC keeps an answer until it is cleared, so it is taken
+// back when no new figure comes in, and once after a start, since the PIC may
+// still hold one from before.
+static constexpr uint32_t PID_ANSWER_EXPIRE_MS         = 600000UL;  // 10 min without a new figure
+static constexpr uint32_t PID_ANSWER_REFRESH_MS        = 300000UL;  // the PIC forgets it when it resets
+
+struct ThermostatAnswer {
+  enum class Action : uint8_t { None = 0, Set, Clear };
+
+  uint8_t  iMsgId     = 0;
+  bool     bFixed     = false;  // f8.8, otherwise a counter of 16 bits
+  float    fMax       = 0.0f;
+
+  bool     bHasValue  = false;
+  bool     bCleared   = false;  // False after a start: the PIC may hold an old answer
+  uint16_t iRaw       = 0;
+  uint16_t iSent      = 0;
+  uint32_t lastValueMs = 0;
+  uint32_t lastSentMs  = 0;
+
+  ThermostatAnswer(uint8_t msgId, bool fixed, float maxValue) : iMsgId(msgId), bFixed(fixed), fMax(maxValue) {}
+
+  bool onValue(float value, uint32_t nowMs) {
+    if (!std::isfinite(value) || value < 0.0f || value > fMax) return false;
+    iRaw = (uint16_t)(value * (bFixed ? 256.0f : 1.0f) + 0.5f);
+    bHasValue = true;
+    lastValueMs = nowMs;
+    return true;
+  }
+
+  float value() const { return bHasValue ? (bFixed ? iRaw / 256.0f : (float)iRaw) : -1.0f; }
+
+  // active: the PID is in charge. Otherwise the thermostat gets the boiler's own answer.
+  Action step(bool active, uint32_t nowMs) {
+    if (bHasValue && (uint32_t)(nowMs - lastValueMs) > PID_ANSWER_EXPIRE_MS) bHasValue = false;
+    if (!active || !bHasValue) {
+      if (bCleared) return Action::None;
+      bCleared = true;
+      return Action::Clear;
+    }
+    if (!bCleared && lastSentMs != 0 && iSent == iRaw
+        && (uint32_t)(nowMs - lastSentMs) < PID_ANSWER_REFRESH_MS) return Action::None;
+    bCleared = false;
+    iSent = iRaw;
+    lastSentMs = nowMs ? nowMs : 1;
+    return Action::Set;
+  }
+};
+
+struct NamedAnswer {
+  const char *name;  // in MQTT and REST
+  ThermostatAnswer answer;
+};
+
 enum class PidAction : uint8_t {
   None = 0,     // No serial command needed on this tick
   Heat,         // Send CH=1 and CS=<flowSetpoint>

@@ -584,6 +584,29 @@ static void test_continuous_request() {
   printf("test_continuous_request passed\n");
 }
 
+// A value on the thermostat: sent when it changes, repeated for a PIC that was
+// reset, taken back when nothing new comes in or the PID is off.
+static void test_thermostat_answer() {
+  typedef ThermostatAnswer::Action A;
+  ThermostatAnswer p(17, true, 100.0f);
+  uint32_t t = 4294900000UL;  // rolls over on the way
+  assert(p.step(true, t) == A::Clear && p.step(true, t) == A::None);  // left over from before the start
+  assert(!p.onValue(-1.0f, t) && !p.onValue(101.0f, t) && !p.onValue(NAN, t) && !p.bHasValue && p.value() == -1.0f);
+  assert(p.onValue(29.0f, t) && p.step(true, t) == A::Set && p.iSent == 29 * 256);
+  assert(p.step(true, t += 1000) == A::None);
+  assert(p.onValue(0.0f, t) && p.step(true, t) == A::Set && p.iSent == 0);
+  assert(p.step(true, t += PID_ANSWER_REFRESH_MS) == A::Set);
+  assert(p.step(true, t += PID_ANSWER_REFRESH_MS + 1) == A::Clear && !p.bHasValue);
+  assert(p.step(true, t += 1000) == A::None);
+  assert(p.onValue(49.9f, t) && p.step(true, t) == A::Set && approx(p.value(), 49.9f, 0.01f));
+  assert(p.step(false, t += 1000) == A::Clear && p.step(false, t += 1000) == A::None);
+  assert(p.step(true, t += 1000) == A::Set);  // back in charge with a fresh figure
+  ThermostatAnswer c(120, false, 65535.0f);
+  assert(c.onValue(1234.0f, t) && c.step(true, t) == A::Set && c.iSent == 1234 && c.value() == 1234.0f);
+  assert(c.onValue(65535.0f, t) && c.iRaw == 65535 && !c.onValue(65536.0f, t));
+  printf("test_thermostat_answer passed\n");
+}
+
 int main() {
   test_disabled_by_default();
   test_failsafe_without_room_temp();
@@ -601,6 +624,7 @@ int main() {
   test_integral_drains_while_idle();
   test_integral_holds_while_water_lags();
   test_continuous_request();
+  test_thermostat_answer();
   test_learning_waits();
   test_learning_converges();
   printf("ALL PID THERMOSTAT TESTS PASSED!\n");
