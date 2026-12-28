@@ -332,6 +332,42 @@ static void test_integral_holds_while_boiler_does_not_follow() {
   assert(pid.fITerm > 0.1f);
 }
 
+// Water that stays behind the setpoint: a heat pump at its maximum, which quiet
+// hours lower. The integral waits, but still goes down above target.
+static void test_integral_holds_while_water_lags() {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.fTargetTemp = 19.0f;
+  PidController pid;
+  uint32_t t = 1000;
+  auto run = [&](float room, float water, uint8_t status, int steps) {
+    for (int k = 0; k < steps; k++, t += 10000) {
+      pid.onRoomTemp(room, t);
+      pid.onOutsideTemp(6.0f, t);
+      if (water > 0) pid.onBoilerTemp(water, t);
+      pid.onSlaveStatus(status);
+      pid.step(cfg, t);
+    }
+  };
+  run(18.8f, 25.0f, 0x02, 2);
+  const float start = pid.fITerm;
+  run(18.8f, 25.0f, 0x02, 360);            // asks about 31, gets 25
+  assert(pid.bHeating && pid.bLags);
+  assert(approx(pid.fITerm, start, 0.001f));
+  run(18.8f, pid.fSlewedFlow - 0.5f, 0x02, 90);  // caught up: counts again
+  assert(!pid.bLags && pid.fITerm > start + 0.3f);
+  const float built = pid.fITerm;
+  run(19.1f, 20.0f, 0x02, 90);             // behind, but above target: goes down
+  assert(pid.bLags && pid.fITerm < built - 0.1f);
+  run(18.8f, 20.0f, 0x04, 1);              // hot water: says nothing about heating
+  assert(!pid.bLags);
+  // Without a recent water temperature it is as before.
+  const float held = pid.fITerm;
+  run(18.8f, 0.0f, 0x02, 120);
+  assert(!pid.bLags && pid.fITerm > held + 0.2f);
+  printf("test_integral_holds_while_water_lags passed\n");
+}
+
 // After a stop the overshoot takes the integral down again, but never below
 // zero, and not when the room is far above target (setback, sun).
 static void test_integral_drains_while_idle() {
@@ -467,15 +503,16 @@ static void test_learning_waits() {
   };
   // room, outside known, water, status, integral, steps, learns
   struct Case { float room; bool out; float water; uint8_t status; float i; int steps; bool learns; } cases[] = {
-    {18.90f, true, 28.0f, 0x02, 3.0f, 600, true},    // settled run
-    {18.90f, true, 28.0f, 0x02, 3.0f, 300, false},   // not long enough
-    {18.50f, true, 28.0f, 0x02, 3.0f, 600, false},   // room still far away
-    {18.90f, false, 28.0f, 0x02, 3.0f, 600, false},  // outside temperature unknown
+    {18.90f, true, 33.5f, 0x02, 3.0f, 600, true},    // settled run
+    {18.90f, true, 33.5f, 0x02, 3.0f, 300, false},   // not long enough
+    {18.50f, true, 33.5f, 0x02, 3.0f, 600, false},   // room still far away
+    {18.90f, false, 33.5f, 0x02, 3.0f, 600, false},  // outside temperature unknown
     {18.90f, true, 0.0f, 0x02, 3.0f, 600, false},    // water temperature unknown
-    {18.90f, true, 28.0f, 0x06, 3.0f, 600, false},   // hot water
-    {18.90f, true, 28.0f, 0x00, 3.0f, 600, false},   // boiler does not follow
+    {18.90f, true, 33.5f, 0x06, 3.0f, 600, false},   // hot water
+    {18.90f, true, 33.5f, 0x00, 3.0f, 600, false},   // boiler does not follow
     {18.95f, true, 40.0f, 0x02, -3.0f, 600, false},  // at its minimum: water warmer than asked
-    {18.95f, true, 25.0f, 0x02, -3.0f, 600, true},
+    {18.95f, true, 27.0f, 0x02, -3.0f, 600, true},
+    {18.90f, true, 20.0f, 0x02, 3.0f, 600, false},   // at its maximum: water colder than asked
   };
   for (const Case &c : cases) {
     PidConfig cfg;
@@ -514,6 +551,7 @@ int main() {
   test_integral_holds_while_boiler_does_not_follow();
   test_millis_rollover();
   test_integral_drains_while_idle();
+  test_integral_holds_while_water_lags();
   test_learning_waits();
   test_learning_converges();
   printf("ALL PID THERMOSTAT TESTS PASSED!\n");

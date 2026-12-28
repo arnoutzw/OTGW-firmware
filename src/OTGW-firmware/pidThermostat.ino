@@ -281,7 +281,7 @@ void handlePidAPI(HTTPMethod method)
 {
   if (method == HTTP_GET) {
     const uint32_t now = millis();
-    char buf[832];
+    char buf[864];
     char fTarget[10], fRoom[10], fOut[10], fBase[10], fP[10], fI[10], fD[10], fFlow[10];
     char fKp[10], fKi[10], fKd[10], fSlope[10], fOffset[10], fMin[10], fMax[10], fDb[10], fLSlope[12], fLOffset[12];
 
@@ -312,7 +312,7 @@ void handlePidAPI(HTTPMethod method)
            "\"target\":%s,\"room_temp\":%s,\"room_temp_fresh\":%s,\"room_temp_age_s\":%lu,"
            "\"outside_temp\":%s,\"outside_temp_fresh\":%s,"
            "\"base_flow\":%s,\"p_term\":%s,\"i_term\":%s,\"d_term\":%s,\"flow_setpoint\":%s,"
-           "\"heating\":%s,\"dhw_active\":%s,\"controlling_pic\":%s,"
+           "\"heating\":%s,\"lagging\":%s,\"dhw_active\":%s,\"controlling_pic\":%s,"
            "\"follow_isense\":%s,\"sync_to_isense\":%s,"
            "\"kp\":%s,\"ki\":%s,\"kd\":%s,"
            "\"curve_slope\":%s,\"curve_offset\":%s,"
@@ -326,6 +326,7 @@ void handlePidAPI(HTTPMethod method)
       fOut, g_pid.isOutsideTempFresh(now) ? "true" : "false",
       fBase, fP, fI, fD, fFlow,
       g_pid.bHeating ? "true" : "false",
+      g_pid.bLags ? "true" : "false",
       g_pid.bDhwActive ? "true" : "false",
       g_pid.bControllingPic ? "true" : "false",
       settings.pid.bFollowIsense ? "true" : "false",

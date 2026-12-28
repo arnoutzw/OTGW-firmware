@@ -64,6 +64,7 @@ static constexpr uint32_t PID_LEARN_SETTLE_MS          = 3600000UL; // boiler he
 static constexpr uint32_t PID_FOLLOW_SETTLE_MS         = 1800000UL; // after this the water shows whether it follows
 static constexpr uint32_t PID_BOILER_TEMP_STALE_MS     = 300000UL;
 static constexpr float    PID_FOLLOW_SLACK_C           = 1.0f;      // warmer than asked by more: boiler at its minimum
+static constexpr float    PID_LAG_SLACK_C              = 1.0f;      // colder than asked by more: boiler gives all it can or may
 static constexpr float    PID_LEARN_IDLE_FLOOR_C       = -2.0f;     // overshoot after a run may take the integral here
 static constexpr float    PID_LEARN_SLOPE_MIN          = 0.2f;      // limits of the curve that learning can reach
 static constexpr float    PID_LEARN_SLOPE_MAX          = 1.5f;
@@ -129,6 +130,7 @@ struct PidController {
   bool        bHasBoilerTemp   = false;
   bool        bChRun           = false;  // Boiler heats the house, without hot water, since chRunSinceMs
   bool        bFollows         = false;  // Its water was not warmer than asked, so the setpoint counts
+  bool        bLags            = false;  // Its water is colder than asked: warming up, or at its maximum
   bool        bLearning        = false;  // The integral moves into the curve at this moment
   bool        bAboveBand       = false;  // Room is above target + deadband since aboveBandSinceMs
 
@@ -212,14 +214,21 @@ struct PidController {
 
   // Whether the water follows the setpoint. A heat pump at its minimum makes
   // it warmer than asked; then a lower setpoint changes nothing and the
-  // integral says nothing about the curve.
+  // integral says nothing about the curve. A heat pump at its maximum leaves
+  // it colder than asked. That maximum is not fixed: quiet hours lower it (the
+  // Weheat then stops at 38 or 46 % of its compressor) and OpenTherm does not
+  // tell, so the water is what shows it.
   void watchBoiler(uint32_t nowMs) {
     const bool run = bHeating && bBoilerChActive && !bDhwActive;
     if (run && !bChRun) chRunSinceMs = nowMs;
     bChRun = run;
     if (!bHasBoilerTemp || (uint32_t)(nowMs - lastBoilerTempMs) > PID_BOILER_TEMP_STALE_MS) {
       bFollows = false;
-    } else if (run && (uint32_t)(nowMs - chRunSinceMs) >= PID_FOLLOW_SETTLE_MS) {
+      bLags = false;
+      return;
+    }
+    bLags = run && fBoilerTemp < fSlewedFlow - PID_LAG_SLACK_C;
+    if (run && (uint32_t)(nowMs - chRunSinceMs) >= PID_FOLLOW_SETTLE_MS) {
       bFollows = fBoilerTemp <= fSlewedFlow + PID_FOLLOW_SLACK_C;
     }
   }
@@ -456,6 +465,9 @@ struct PidController {
       // Demand that the boiler does not follow must not wind up the integral.
       const bool notFollowed = bHasSlaveStatus && !bBoilerChActive && (fError > 0.0f);
 
+      // Nor must demand that it cannot meet: more would not make it warmer.
+      const bool atMaximum = bLags && (fError > 0.0f);
+
       // Overshoot after a stop counts too, or the integral only ever climbs from
       // one run to the next. Idle time can undo a positive integral but does not
       // push it below zero. Only while learning, and if the water followed the
@@ -467,12 +479,12 @@ struct PidController {
       const bool idleHold  = idleAbove && (fITerm <= idleFloor || fError < -PID_IDLE_DRAIN_MAX_C);
       const bool atMinimum = learn && bHeating && !bFollows && (fError < 0.0f);
 
-      if (!bDhwActive && !satHigh && !satLow && !notFollowed && !idleHold && !atMinimum) {
+      if (!bDhwActive && !satHigh && !satLow && !notFollowed && !idleHold && !atMinimum && !atMaximum) {
         const float low = idleAbove ? idleFloor : -PID_INTEGRAL_CLAMP_C;
         fITerm = clampf(fITerm + cfg.fKi * fError * dtSec, low, PID_INTEGRAL_CLAMP_C);
       }
 
-      bLearning = learn && bChRun && (uint32_t)(nowMs - chRunSinceMs) >= PID_LEARN_SETTLE_MS
+      bLearning = learn && bChRun && !bLags && (uint32_t)(nowMs - chRunSinceMs) >= PID_LEARN_SETTLE_MS
           && isOutsideTempFresh(nowMs) && fabsf(fError) <= PID_LEARN_MAX_ERROR_C
           && preIntegralFlow > minFlow && preIntegralFlow < maxFlow
           && bHasBoilerTemp && (uint32_t)(nowMs - lastBoilerTempMs) <= PID_BOILER_TEMP_STALE_MS
