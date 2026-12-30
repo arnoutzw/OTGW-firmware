@@ -178,7 +178,7 @@ struct PidConfig {
   float    fDeadband         = 0.15f;   // Room temp hysteresis half-band (°C)
   bool     bContinuous       = false;   // Always ask for heat; the heat pump stops and starts by itself
   bool     bLearnCurve       = false;   // Let the integral correct the curve; off = the two below are ignored
-  bool     bClimb            = false;   // Climb to a higher target with extra warm water; off = the two below do nothing
+  bool     bClimb            = true;    // Climb to a higher target with extra warm water; off = the two below do nothing
   float    fClimbBoost       = 10.0f;   // Most that a climb adds to the curve (°C flow)
   float    fClimbTaper       = 0.5f;    // The extra goes down over this last part (°C room)
   float    fLearnedSlope     = 0.0f;    // Learned correction on fCurveSlope

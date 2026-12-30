@@ -29,7 +29,7 @@ On PIC `gateway 6.x`, changing a remote override on a Remeha iSense (`TStatISens
   - Water more than 1 °C warmer than asked means the boiler is at its minimum; then the integral does not go down and nothing negative is learned. If the water did follow, overshoot after a run may take the integral to `-2 °C`, which is how a curve that is too high comes down.
   - The learned curve stays within a slope of 0.2 to 1.5 and an offset of 15 to 35 °C. It is saved at most every 6 hours, so a restart can lose the last few hours.
   - Setting `curve_slope` or `curve_offset`, or sending `forget_learned`, clears it. With `learn` off it is kept but not used.
-- **Climb to a higher target (`climb`, off by default):** the curve gives the water that holds a temperature, not the water that reaches it soon. With `climb` on, a target raised by more than 0.05 °C adds `climb_boost` to the flow setpoint. A start-up further than `climb_taper` below the target does the same.
+- **Climb to a higher target (`climb`, on by default):** the curve gives the water that holds a temperature, not the water that reaches it soon. With `climb` on, a target raised by more than 0.05 °C adds `climb_boost` to the flow setpoint. A start-up further than `climb_taper` below the target does the same.
   - Over the last `climb_taper` degrees the boost goes down in proportion to the error, while the integral runs faster to take over what is still needed. The climb ends 0.025 °C below the target.
   - Heat pumps that regulate their compressor on the difference between requested and measured water wind up when the request is far ahead, and then keep running at full power after the water has passed it. During a climb the request therefore stays 0.4 times the wanted difference ahead of the water (`MsgID 25`), at least 1 °C, or 5 °C while the pump is at rest. It goes up without the limit of 1 °C per minute; going down keeps that limit.
   - During hot water, or without a recent water temperature, the request does not follow the water, because the sensor may then show the hot water circuit.
@@ -78,7 +78,7 @@ curl -X POST http://<otgw-ip>/api/v2/pid \
 | `PIDcurveoffset` | `20.0` °C | `10.0 .. 50.0` |
 | `PIDcontinuous` | `false` | `true` / `false` |
 | `PIDlearn` | `false` | `true` / `false` |
-| `PIDclimb` | `false` | `true` / `false` |
+| `PIDclimb` | `true` | `true` / `false` |
 | `PIDclimbboost` | `10.0` °C | `0.0 .. 30.0` |
 | `PIDclimbtaper` | `0.5` °C | `0.1 .. 3.0` |
 | `PIDlearnedslope` | `0.0` | written by the gateway |
