@@ -663,8 +663,11 @@ static Step stepResponse(bool follow, float from, float to, float outside, float
   return r;
 }
 
+// The compressor gives at most 98 %. In quiet hours it stops at 46 %, and some
+// runs outside them stayed level at 69 % without a known reason.
 static void test_climb_beats_the_curve() {
-  const float cases[][4] = {{20.0f, 21.0f, 8.0f, 69.0f}, {18.8f, 20.0f, 10.5f, 46.0f}, {19.0f, 20.0f, 3.0f, 69.0f}, {19.1f, 19.6f, 10.6f, 46.0f}};
+  const float cases[][4] = {{20.0f, 21.0f, 8.0f, 98.0f}, {19.0f, 20.0f, 3.0f, 98.0f}, {19.1f, 19.6f, 10.6f, 98.0f},
+                           {20.0f, 21.0f, 8.0f, 69.0f}, {19.0f, 20.0f, 3.0f, 69.0f}, {18.8f, 20.0f, 10.5f, 46.0f}, {19.1f, 19.6f, 10.6f, 46.0f}};
   for (const auto &c : cases) {
     const Step a = stepResponse(false, c[0], c[1], c[2], c[3]), b = stepResponse(true, c[0], c[1], c[2], c[3]);
     printf("  %.1f -> %.1f at %.1f, %.0f %%: 80 %% in %.1f h (was %.1f), over %.2f (%.2f), error %.2f K.h (%.2f), water too warm %.1f (%.1f)\n",
@@ -672,8 +675,11 @@ static void test_climb_beats_the_curve() {
     assert(b.hoursTo80 < a.hoursTo80 && b.error < 0.95f * a.error && b.over <= a.over + 0.05f);
   }
   // Hot water halfway delays it, but does not make it overshoot.
-  const Step hot = stepResponse(true, 20.0f, 21.0f, 8.0f, 69.0f, 1.0f, 1.6f);
-  assert(hot.over < 0.15f && hot.hoursTo80 < 6.0f);
+  const float limits[] = {69.0f, 98.0f};
+  for (float most : limits) {
+    const Step hot = stepResponse(true, 20.0f, 21.0f, 8.0f, most, 1.0f, 1.6f);
+    assert(hot.over < 0.15f && hot.hoursTo80 < 6.0f);
+  }
   printf("test_climb_beats_the_curve passed\n");
 }
 
