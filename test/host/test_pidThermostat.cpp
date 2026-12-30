@@ -7,17 +7,25 @@ static bool approx(float a, float b, float eps = 0.05f) {
   return fabsf(a - b) <= eps;
 }
 
+// Climbing is on by default. The tests of the ordinary control law go without.
+static PidConfig curveOnly() {
+  PidConfig cfg;
+  cfg.bClimb = false;
+  return cfg;
+}
+
 static void test_disabled_by_default() {
   PidConfig cfg;
   PidController pid;
   assert(!cfg.bEnabled);
+  assert(cfg.bClimb);
   PidStepResult r = pid.step(cfg, 1000);
   assert(r.action == PidAction::None);
   assert(pid.runState == PidRunState::Disabled);
 }
 
 static void test_failsafe_without_room_temp() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   PidController pid;
   PidStepResult r = pid.step(cfg, 1000);
@@ -26,7 +34,7 @@ static void test_failsafe_without_room_temp() {
 }
 
 static void test_weather_curve_and_pid_heating() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 20.0f;
   cfg.fCurveSlope = 0.7f;
@@ -52,7 +60,7 @@ static void test_weather_curve_and_pid_heating() {
 }
 
 static void test_min_on_off_and_idle_safe_cs() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 20.0f;
   cfg.fDeadband = 0.15f;
@@ -98,7 +106,7 @@ static void test_min_on_off_and_idle_safe_cs() {
 }
 
 static void test_heartbeat_refresh_and_stale_sensor_failsafe() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 20.0f;
   cfg.iSensorTimeoutSec = 300;
@@ -133,7 +141,7 @@ static void test_heartbeat_refresh_and_stale_sensor_failsafe() {
 }
 
 static void test_dhw_freezes_integral() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 20.0f;
   cfg.fKi = 0.01f;
@@ -159,7 +167,7 @@ static void test_dhw_freezes_integral() {
 }
 
 static void test_isense_setpoint_input_and_ha_independence() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.bFollowIsense = true;
   cfg.bSyncToIsense = false;
@@ -194,7 +202,7 @@ static void test_isense_setpoint_input_and_ha_independence() {
 }
 
 static void test_disable_and_mode_off() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.bModeHeat = true;
   cfg.fTargetTemp = 20.0f;
@@ -222,7 +230,7 @@ static void test_disable_and_mode_off() {
 }
 
 static void test_millis_rollover() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 20.0f;
   cfg.iSensorTimeoutSec = 300;
@@ -254,7 +262,7 @@ static PidStepResult run(PidController &pid, PidConfig &cfg, float room, uint32_
 }
 
 static void test_short_target_dip_does_not_stop() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 20.0f;
   PidController pid;
@@ -281,7 +289,7 @@ static void test_short_target_dip_does_not_stop() {
 }
 
 static void test_flow_setpoint_moves_gradually() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 20.0f;
   cfg.fKi = 0.0f;
@@ -299,7 +307,7 @@ static void test_flow_setpoint_moves_gradually() {
 }
 
 static void test_takeover_keeps_running_boiler_on() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 20.0f;
   PidController pid;
@@ -319,7 +327,7 @@ static void test_takeover_keeps_running_boiler_on() {
 }
 
 static void test_integral_holds_while_boiler_does_not_follow() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 20.0f;
   PidController pid;
@@ -335,7 +343,7 @@ static void test_integral_holds_while_boiler_does_not_follow() {
 // Water that stays behind the setpoint: a heat pump at its maximum, which quiet
 // hours lower. The integral waits, but still goes down above target.
 static void test_integral_holds_while_water_lags() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 19.0f;
   PidController pid;
@@ -371,7 +379,7 @@ static void test_integral_holds_while_water_lags() {
 // After a stop the overshoot takes the integral down again, but never below
 // zero, and not when the room is far above target (setback, sun).
 static void test_integral_drains_while_idle() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 19.0f;
   cfg.fKi = 0.002f;
@@ -422,7 +430,7 @@ static void test_integral_drains_while_idle() {
 // least minHeat kW.
 struct Winter { float slope, offset, at5, rms; };
 static Winter winter(float offset, float slope, bool learn, float minHeat, float cold, int days) {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fKi = 0.0005f;
   cfg.fCurveOffset = offset;
@@ -515,7 +523,7 @@ static void test_learning_waits() {
     {18.90f, true, 20.0f, 0x02, 3.0f, 600, false},   // at its maximum: water colder than asked
   };
   for (const Case &c : cases) {
-    PidConfig cfg;
+    PidConfig cfg = curveOnly();
     cfg.bEnabled = true;
     cfg.fKi = 0.0f;
     cfg.bLearnCurve = true;
@@ -539,7 +547,7 @@ static void test_learning_waits() {
 // With a continuous request a warm room lowers the water but never stops the
 // request, and the integral does not run away while the heat pump rests.
 static void test_continuous_request() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 20.0f;
   cfg.fKp = 8.0f;
@@ -614,7 +622,7 @@ static void test_thermostat_answer() {
 struct Step { float hoursTo80; float over; float error; float tooWarm; };
 
 static Step stepResponse(bool follow, float from, float to, float outside, float maxPower, float hotFrom = -1.0f, float hotTo = -1.0f) {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.fTargetTemp = 16.5f;
   cfg.fKp = 8.0f;
@@ -684,7 +692,7 @@ static void test_climb_beats_the_curve() {
 }
 
 static void test_climb_details() {
-  PidConfig cfg;
+  PidConfig cfg = curveOnly();
   cfg.bEnabled = true;
   cfg.bContinuous = true;
   cfg.bClimb = true;
