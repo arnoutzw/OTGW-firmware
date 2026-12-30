@@ -73,6 +73,24 @@ static constexpr float    PID_LEARN_OFFSET_MAX         = 35.0f;
 static constexpr float    PID_LEARN_MID_C              = 12.0f;     // usual target - outside, and its spread
 static constexpr float    PID_LEARN_SPREAD_C           = 8.0f;
 
+// Climbing: an optional way to handle a higher target. Until the room is there,
+// up to fClimbBoost comes on top of the curve. It goes down again over the last
+// fClimbTaper degrees, and the ordinary PID takes over.
+//  - Measured in December 2026: the water circuit with its radiators holds
+//    0.147 kWh/K and gives off about 0.13 kW/K. Water that is 10 °C warmer than
+//    needed still holds 1.5 kWh, enough for the last tenths in the room.
+//  - The compressor is steered by a PI on (asked - water) that winds up when it
+//    asks for more than fits. It then goes on at full power until the water has
+//    been some 5 °C too warm for half an hour. So the request leads the water by
+//    a part of what is still missing.
+static constexpr float    PID_CLIMB_ARRIVED_C          = 0.025f;
+static constexpr float    PID_CLIMB_START_C            = 0.05f;     // a target higher by more than this starts a climb
+static constexpr float    PID_CLIMB_HANDOVER_S         = 14400.0f;  // integral time in the last part: takes over what cold walls ask for
+static constexpr uint32_t PID_CLIMB_LEARN_REST_MS      = 43200000UL; // 12 h: what the walls asked for is not the curve
+static constexpr float    PID_CLIMB_LEAD               = 0.4f;      // lead, as part of wanted - water
+static constexpr float    PID_CLIMB_LEAD_MIN_C         = 1.0f;
+static constexpr float    PID_CLIMB_LEAD_START_C       = 5.0f;      // a heat pump at rest needs this to start
+
 // Values on the thermostat that the heat pump does not give, such as its power,
 // hours and starts. Home Assistant supplies them and the PIC answers them to the
 // thermostat (SR=). The PIC keeps an answer until it is cleared, so it is taken
@@ -160,6 +178,9 @@ struct PidConfig {
   float    fDeadband         = 0.15f;   // Room temp hysteresis half-band (°C)
   bool     bContinuous       = false;   // Always ask for heat; the heat pump stops and starts by itself
   bool     bLearnCurve       = false;   // Let the integral correct the curve; off = the two below are ignored
+  bool     bClimb            = false;   // Climb to a higher target with extra warm water; off = the two below do nothing
+  float    fClimbBoost       = 10.0f;   // Most that a climb adds to the curve (°C flow)
+  float    fClimbTaper       = 0.5f;    // The extra goes down over this last part (°C room)
   float    fLearnedSlope     = 0.0f;    // Learned correction on fCurveSlope
   float    fLearnedOffset    = 0.0f;    // Learned correction on fCurveOffset (°C)
   uint16_t iMinOnSec         = 600;     // Min compressor/burner on time (s)
@@ -189,6 +210,9 @@ struct PidController {
   bool        bFollows         = false;  // Its water was not warmer than asked, so the setpoint counts
   bool        bLags            = false;  // Its water is colder than asked: warming up, or at its maximum
   bool        bLearning        = false;  // The integral moves into the curve at this moment
+  bool        bClimbing        = false;  // On the way to a higher target
+  bool        bHasGoal         = false;
+  bool        bHasArrived      = false;
   bool        bAboveBand       = false;  // Room is above target + deadband since aboveBandSinceMs
 
   float       fRoomTemp        = 0.0f;
@@ -197,6 +221,8 @@ struct PidController {
   float       fBoilerTemp      = 0.0f;
 
   float       fError           = 0.0f;
+  float       fGoal            = 0.0f;   // Target at the previous computation
+  float       fBoost           = 0.0f;   // What the climb adds to the curve
   float       fBaseFlow        = 0.0f;
   float       fPTerm           = 0.0f;
   float       fITerm           = 0.0f;
@@ -218,6 +244,7 @@ struct PidController {
   uint32_t    lastComputeMs       = 0;
   uint32_t    lastStateChangeMs   = 0;
   uint32_t    aboveBandSinceMs    = 0;
+  uint32_t    arrivedMs           = 0;
   uint32_t    lastCommandSendMs   = 0;
   uint32_t    ignoreIsenseUntilMs = 0;
   bool        bHasStateChange     = false;
@@ -238,6 +265,52 @@ struct PidController {
     fDTerm = 0.0f;
     fFilteredDeriv = 0.0f;
     bHasPrevRoom = false;
+    endClimb();
+  }
+
+  void endClimb() {
+    bClimbing = false;
+    bHasGoal = false;
+    fBoost = 0.0f;
+  }
+
+  bool isBoilerTempFresh(uint32_t nowMs) const {
+    return bHasBoilerTemp && (uint32_t)(nowMs - lastBoilerTempMs) <= PID_BOILER_TEMP_STALE_MS;
+  }
+
+  // A higher target starts a climb, or a cold room when the PID takes over. A
+  // room that gets colder later on is for the PID.
+  void updateClimb(const PidConfig &cfg, uint32_t nowMs) {
+    if (!cfg.bClimb) {
+      endClimb();
+      return;
+    }
+    const float taper = climbTaper(cfg);
+    if (bHasGoal ? (cfg.fTargetTemp > fGoal + PID_CLIMB_START_C && fError > PID_CLIMB_START_C)
+                 : (fError > taper)) {
+      bClimbing = true;
+    }
+    if (bClimbing && fError <= PID_CLIMB_ARRIVED_C) {
+      bClimbing = false;
+      bHasArrived = true;
+      arrivedMs = nowMs;
+    }
+    if (bHasArrived && (uint32_t)(nowMs - arrivedMs) >= PID_CLIMB_LEARN_REST_MS) bHasArrived = false;
+    fGoal = cfg.fTargetTemp;
+    bHasGoal = true;
+    const float most = climbBoost(cfg);
+    fBoost = bClimbing ? clampf(most * fError / taper, 0.0f, most) : 0.0f;
+  }
+
+  static float climbBoost(const PidConfig &cfg) { return clampf(cfg.fClimbBoost, 0.0f, 30.0f); }
+  static float climbTaper(const PidConfig &cfg) { return clampf(cfg.fClimbTaper, 0.1f, 3.0f); }
+
+  // The request with climbing on: at once, but not further ahead of the
+  // water than the compressor's own regulator can use.
+  float leadWater(float wanted, uint32_t nowMs) const {
+    if (bDhwActive || !isBoilerTempFresh(nowMs) || wanted <= fBoilerTemp) return wanted;
+    const float least = bBoilerChActive ? PID_CLIMB_LEAD_MIN_C : PID_CLIMB_LEAD_START_C;
+    return fminf(wanted, fBoilerTemp + fmaxf(least, PID_CLIMB_LEAD * (wanted - fBoilerTemp)));
   }
 
   void onRoomTemp(float tempC, uint32_t nowMs) {
@@ -403,6 +476,7 @@ struct PidController {
     if (!isRoomTempFresh(cfg, nowMs)) {
       runState = PidRunState::Failsafe;
       bHeating = false;
+      endClimb();
       fOutputFlow = 0.0f;
       if (bControllingPic) {
         bControllingPic = false;
@@ -466,6 +540,7 @@ struct PidController {
       fBaseFlow = curveOffset(cfg) + curveSlope(cfg) * deltaOut;
 
       fError = cfg.fTargetTemp - fRoomTemp;
+      updateClimb(cfg, nowMs);
       fPTerm = cfg.fKp * fError;
 
       // Derivative on measurement (avoids derivative kick on setpoint steps).
@@ -523,7 +598,7 @@ struct PidController {
       watchBoiler(nowMs);
 
       // Tentative output before integral update (for conditional anti-windup).
-      const float preIntegralFlow = fBaseFlow + fPTerm + fITerm + fDTerm;
+      const float preIntegralFlow = fBaseFlow + fBoost + fPTerm + fITerm + fDTerm;
       const bool satHigh = (preIntegralFlow >= maxFlow) && (fError > 0.0f);
       const bool satLow  = bHeating && (preIntegralFlow <= minFlow) && (fError < 0.0f);
 
@@ -548,10 +623,13 @@ struct PidController {
 
       if (!bDhwActive && !satHigh && !satLow && !notFollowed && !idleHold && !atMinimum && !atMaximum) {
         const float low = idleAbove ? idleFloor : -PID_INTEGRAL_CLAMP_C;
-        fITerm = clampf(fITerm + cfg.fKi * fError * dtSec, low, PID_INTEGRAL_CLAMP_C);
+        const bool lastPart = bClimbing && fError < climbTaper(cfg);
+        const float ki = lastPart ? fmaxf(cfg.fKi, climbBoost(cfg) / climbTaper(cfg) / PID_CLIMB_HANDOVER_S) : cfg.fKi;
+        fITerm = clampf(fITerm + ki * fError * dtSec, low, PID_INTEGRAL_CLAMP_C);
       }
 
-      bLearning = learn && bChRun && !bLags && (uint32_t)(nowMs - chRunSinceMs) >= PID_LEARN_SETTLE_MS
+      bLearning = learn && bChRun && !bLags && !bClimbing && !bHasArrived
+          && (uint32_t)(nowMs - chRunSinceMs) >= PID_LEARN_SETTLE_MS
           && isOutsideTempFresh(nowMs) && fabsf(fError) <= PID_LEARN_MAX_ERROR_C
           && preIntegralFlow > minFlow && preIntegralFlow < maxFlow
           && bHasBoilerTemp && (uint32_t)(nowMs - lastBoilerTempMs) <= PID_BOILER_TEMP_STALE_MS
@@ -559,11 +637,16 @@ struct PidController {
       if (bLearning) learnCurve(cfg, deltaOut, dtSec);
 
       if (bHeating) {
-        const float rawFlow = fBaseFlow + fPTerm + fITerm + fDTerm;
+        const float rawFlow = fBaseFlow + fBoost + fPTerm + fITerm + fDTerm;
         const float wanted = clampf(rawFlow, minFlow, maxFlow);
         const float maxMove = PID_FLOW_SLEW_C_PER_S * dtSec;
         // A new run starts at the wanted temperature; within a run it moves gradually.
-        fSlewedFlow = wasHeating ? clampf(wanted, fSlewedFlow - maxMove, fSlewedFlow + maxMove) : wanted;
+        if (cfg.bClimb) {
+          const float ahead = leadWater(wanted, nowMs);
+          fSlewedFlow = wasHeating ? fmaxf(ahead, fSlewedFlow - maxMove) : ahead;
+        } else {
+          fSlewedFlow = wasHeating ? clampf(wanted, fSlewedFlow - maxMove, fSlewedFlow + maxMove) : wanted;
+        }
         fSlewedFlow = clampf(fSlewedFlow, minFlow, maxFlow);
         fOutputFlow = roundTenth(fSlewedFlow);
         runState = PidRunState::Heating;

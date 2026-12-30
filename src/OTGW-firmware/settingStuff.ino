@@ -310,6 +310,9 @@ bool writeSettings(bool show)
   ok = writeJsonFloatKV(file, F("PIDcurveslope"), settings.pid.fCurveSlope, 2, true) && ok;
   ok = writeJsonFloatKV(file, F("PIDcurveoffset"), settings.pid.fCurveOffset, 1, true) && ok;
   ok = writeJsonBoolKV(file, F("PIDcontinuous"), settings.pid.bContinuous, true) && ok;
+  ok = writeJsonBoolKV(file, F("PIDclimb"), settings.pid.bClimb, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDclimbboost"), settings.pid.fClimbBoost, 1, true) && ok;
+  ok = writeJsonFloatKV(file, F("PIDclimbtaper"), settings.pid.fClimbTaper, 2, true) && ok;
   ok = writeJsonBoolKV(file, F("PIDlearn"), settings.pid.bLearnCurve, true) && ok;
   ok = writeJsonFloatKV(file, F("PIDlearnedslope"), settings.pid.fLearnedSlope, 4, true) && ok;
   ok = writeJsonFloatKV(file, F("PIDlearnedoffset"), settings.pid.fLearnedOffset, 3, true) && ok;
@@ -758,6 +761,9 @@ void updateSetting(const char *field, const char *newValue)
   else if (strcasecmp_P(field, PSTR("PIDcurveslope")) == 0)    settings.pid.fCurveSlope = PidController::clampf(atof(newValue), 0.0f, 5.0f);
   else if (strcasecmp_P(field, PSTR("PIDcurveoffset")) == 0)   settings.pid.fCurveOffset = PidController::clampf(atof(newValue), 10.0f, 50.0f);
   else if (strcasecmp_P(field, PSTR("PIDcontinuous")) == 0)    settings.pid.bContinuous = EVALBOOLEAN(newValue);
+  else if (strcasecmp_P(field, PSTR("PIDclimb")) == 0)         settings.pid.bClimb = EVALBOOLEAN(newValue);
+  else if (strcasecmp_P(field, PSTR("PIDclimbboost")) == 0)    settings.pid.fClimbBoost = PidController::clampf(atof(newValue), 0.0f, 30.0f);
+  else if (strcasecmp_P(field, PSTR("PIDclimbtaper")) == 0)    settings.pid.fClimbTaper = PidController::clampf(atof(newValue), 0.1f, 3.0f);
   else if (strcasecmp_P(field, PSTR("PIDlearn")) == 0)         settings.pid.bLearnCurve = EVALBOOLEAN(newValue);
   else if (strcasecmp_P(field, PSTR("PIDlearnedslope")) == 0)  settings.pid.fLearnedSlope = PidController::clampf(atof(newValue), -5.0f, 1.5f);
   else if (strcasecmp_P(field, PSTR("PIDlearnedoffset")) == 0) settings.pid.fLearnedOffset = PidController::clampf(atof(newValue), -35.0f, 25.0f);

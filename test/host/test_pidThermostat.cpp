@@ -607,6 +607,161 @@ static void test_thermostat_answer() {
   printf("test_thermostat_answer passed\n");
 }
 
+// The house as measured in December 2026: a water circuit of 0.147 kWh/K that
+// gives off 0.13 to 0.18 kW/K, the air and the walls behind it, and a compressor
+// whose own PI on (asked - water) winds up past its maximum. The water sensor
+// shows the hot water loop during a hot water run.
+struct Step { float hoursTo80; float over; float error; float tooWarm; };
+
+static Step stepResponse(bool follow, float from, float to, float outside, float maxPower, float hotFrom = -1.0f, float hotTo = -1.0f) {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.fTargetTemp = 16.5f;
+  cfg.fKp = 8.0f;
+  cfg.fKi = 0.0006f;
+  cfg.fCurveSlope = 0.6f;
+  cfg.fCurveOffset = 27.0f;
+  cfg.fMinFlowTemp = 15.0f;
+  cfg.bContinuous = true;
+  cfg.bClimb = follow;
+  PidController pid;
+  float room = from, wall = from, water = 25.0f, windup = 0.0f, power = 0.0f, rest = 0.0f;
+  bool on = false;
+  Step r = {99.0f, 0.0f, 0.0f, 0.0f};
+  uint32_t t = 10000;
+  for (int k = -180; k < 24 * 360; k++, t += 10000) {
+    const float h = k / 360.0f;
+    if (k == 0) pid.onExternalTargetSet(cfg, to, t);
+    const bool hot = h >= hotFrom && h < hotTo;
+    pid.onRoomTemp(roundf(room * 100.0f) / 100.0f, t);
+    pid.onOutsideTemp(outside, t);
+    pid.onBoilerTemp(hot ? 46.0f : water, t);
+    pid.onSlaveStatus(hot ? 0x04 : on ? 0x02 : 0x00);
+    pid.step(cfg, t);
+    if (k < 0) continue;
+    const float e = pid.fOutputFlow - water;
+    rest += 10.0f;
+    if (hot) { on = false; }
+    else if (!on && e >= 3.0f && rest > 300.0f) { on = true; windup = 6.0f; power = 16.0f; }
+    if (on && power <= 16.5f && e < -4.0f) { on = false; rest = 0.0f; }
+    if (on) {
+      windup = PidController::clampf(windup + 0.5f * e / 6.0f, 0.0f, maxPower + 80.0f);
+      power += PidController::clampf(PidController::clampf(2.4f * e + windup, 16.0f, maxPower) - power, -0.83f, 0.83f);
+      r.tooWarm = fmaxf(r.tooWarm, -e);
+    }
+    const float made = on ? 0.0845f * power + 0.16f + 0.00139f * power * (water - 35.0f) : 0.0f;
+    const float fan = PidController::clampf((water - 30.0f) * 0.017f, 0.0f, 0.3f);
+    const float given = (on ? 0.129f + 0.164f * fan : 0.068f) * (water - room);
+    const float flow = 0.28f * (wall - room);
+    water += (made - given) / 360.0f / 0.147f;
+    room += (given + flow - 0.155f * (room - outside)) / 360.0f / 5.2f;
+    wall -= flow / 360.0f / 30.0f;
+    r.over = fmaxf(r.over, room - to);
+    r.error += fabsf(to - room) / 360.0f;
+    if (r.hoursTo80 > 90.0f && room >= from + 0.8f * (to - from)) r.hoursTo80 = h;
+  }
+  return r;
+}
+
+static void test_climb_beats_the_curve() {
+  const float cases[][4] = {{20.0f, 21.0f, 8.0f, 69.0f}, {18.8f, 20.0f, 10.5f, 46.0f}, {19.0f, 20.0f, 3.0f, 69.0f}, {19.1f, 19.6f, 10.6f, 46.0f}};
+  for (const auto &c : cases) {
+    const Step a = stepResponse(false, c[0], c[1], c[2], c[3]), b = stepResponse(true, c[0], c[1], c[2], c[3]);
+    printf("  %.1f -> %.1f at %.1f, %.0f %%: 80 %% in %.1f h (was %.1f), over %.2f (%.2f), error %.2f K.h (%.2f), water too warm %.1f (%.1f)\n",
+           c[0], c[1], c[2], c[3], b.hoursTo80, a.hoursTo80, b.over, a.over, b.error, a.error, b.tooWarm, a.tooWarm);
+    assert(b.hoursTo80 < a.hoursTo80 && b.error < 0.95f * a.error && b.over <= a.over + 0.05f);
+  }
+  // Hot water halfway delays it, but does not make it overshoot.
+  const Step hot = stepResponse(true, 20.0f, 21.0f, 8.0f, 69.0f, 1.0f, 1.6f);
+  assert(hot.over < 0.15f && hot.hoursTo80 < 6.0f);
+  printf("test_climb_beats_the_curve passed\n");
+}
+
+static void test_climb_details() {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.bContinuous = true;
+  cfg.bClimb = true;
+  cfg.fKp = 8.0f;
+  cfg.fKi = 0.0006f;
+  cfg.fCurveSlope = 0.6f;
+  cfg.fCurveOffset = 27.0f;
+  cfg.fMinFlowTemp = 15.0f;
+  cfg.fTargetTemp = 20.0f;
+  PidController pid;
+  uint32_t t = 10000;
+  auto run = [&](float room, float water, uint8_t status, int steps) {
+    for (int k = 0; k < steps; k++, t += 10000) {
+      pid.onRoomTemp(room, t);
+      pid.onOutsideTemp(10.0f, t);
+      pid.onBoilerTemp(water, t);
+      pid.onSlaveStatus(status);
+      pid.step(cfg, t);
+    }
+    return pid.fOutputFlow;
+  };
+  // At the target it is the ordinary controller: curve 27 + 0.6 * 10 = 33.
+  assert(approx(run(20.0f, 33.0f, 0x02, 60), 33.0f) && !pid.bClimbing && pid.fBoost == 0.0f);
+  // A colder room without a new target is for the PID, not a climb.
+  run(19.3f, 33.0f, 0x02, 1);
+  assert(!pid.bClimbing && approx(pid.fPTerm, 5.6f));
+  run(20.0f, 33.0f, 0x02, 60);
+  // A new target asks for more at once: 27 + 0.6 * 11 + 10 + 8 is over the
+  // maximum of 45, led from 33.
+  pid.onExternalTargetSet(cfg, 21.0f, t);
+  assert(approx(run(20.0f, 33.0f, 0x02, 1), 33.0f + 0.4f * 12.0f, 0.11f) && approx(pid.fBoost, 10.0f) && pid.bClimbing);
+  // A heat pump at rest gets enough to start on; standing or hot water that is
+  // warmer than wanted does not matter.
+  assert(run(20.0f, 40.5f, 0x00, 1) >= 44.9f);
+  // The extra goes down over the last half degree, and only there the integral
+  // works faster, while the water follows.
+  const float far = pid.fITerm;
+  run(20.4f, 44.8f, 0x02, 60);
+  assert(approx(pid.fBoost, 10.0f) && pid.fITerm - far < 0.5f);
+  const float near = pid.fITerm;
+  run(20.75f, 38.0f, 0x04, 60);                 // hot water: it waits
+  assert(approx(pid.fBoost, 5.0f) && pid.fITerm == near);
+  run(20.75f, 41.0f, 0x02, 360);
+  assert(approx(pid.fITerm - near, 1.25f, 0.1f));  // 10 / 0.5 / 4 h * 0.25 for an hour
+  // Arrived: the ordinary controller goes on with what the integral found.
+  const float taken = pid.fITerm;
+  run(20.98f, 38.0f, 0x02, 1);
+  assert(!pid.bClimbing && pid.fBoost == 0.0f && approx(pid.fITerm, taken, 0.01f));
+  run(20.6f, 38.0f, 0x02, 1);
+  assert(!pid.bClimbing);
+  // The curve does not learn from it for 12 hours.
+  cfg.bLearnCurve = true;
+  run(20.95f, 36.0f, 0x02, 11 * 360);
+  assert(!pid.bLearning && cfg.fLearnedOffset == 0.0f);
+  for (int k = 0; k < 720; k++) run(20.95f, pid.fOutputFlow, 0x02, 1);
+  assert(pid.bLearning && cfg.fLearnedOffset > 0.0f);
+  cfg.bLearnCurve = false;
+  // A lower target ends a climb.
+  pid.onExternalTargetSet(cfg, 22.0f, t);
+  run(21.0f, 38.0f, 0x02, 1);
+  assert(pid.bClimbing);
+  pid.onExternalTargetSet(cfg, 17.0f, t);
+  run(21.0f, 38.0f, 0x02, 1);
+  assert(!pid.bClimbing && pid.fBoost == 0.0f);
+  assert(approx(run(21.0f, 38.0f, 0x02, 600), 15.0f));
+  // Never above the maximum. Switched off it leaves nothing behind.
+  cfg.fMaxFlowTemp = 40.0f;
+  pid.onExternalTargetSet(cfg, 22.0f, t);
+  assert(run(20.0f, 39.5f, 0x02, 60) <= 40.0f && pid.bClimbing);
+  cfg.bClimb = false;
+  run(20.0f, 25.0f, 0x02, 1);
+  assert(!pid.bClimbing && pid.fBoost == 0.0f);
+  // A restart in a cold room is a climb too, in one that is nearly warm it is not.
+  cfg.bClimb = true;
+  pid = PidController();
+  run(21.0f, 35.0f, 0x02, 1);
+  assert(pid.bClimbing);
+  pid = PidController();
+  run(21.7f, 35.0f, 0x02, 1);
+  assert(!pid.bClimbing);
+  printf("test_climb_details passed\n");
+}
+
 int main() {
   test_disabled_by_default();
   test_failsafe_without_room_temp();
@@ -625,6 +780,8 @@ int main() {
   test_integral_holds_while_water_lags();
   test_continuous_request();
   test_thermostat_answer();
+  test_climb_details();
+  test_climb_beats_the_curve();
   test_learning_waits();
   test_learning_converges();
   printf("ALL PID THERMOSTAT TESTS PASSED!\n");
