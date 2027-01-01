@@ -47,6 +47,7 @@ static constexpr uint32_t PID_ISENSE_SYNC_SUPPRESS_MS  = 95000UL;   // covers 2x
 // Ephemeral supervisory inputs from Home Assistant (RLS/weather feedforward and MPC target shift).
 // Both expire back to zero automatically if HA stops refreshing them.
 static constexpr float    PID_FEED_CORRECTION_MAX_C    = 3.0f;
+static constexpr float    PID_FEED_CORRECTION_SLEW_S   = 300.0f;    // max 1 °C per 5 min (matches adaptive-stooklijn)
 static constexpr float    PID_TARGET_SHIFT_MIN_C       = -0.15f;
 static constexpr float    PID_TARGET_SHIFT_MAX_C       = 0.30f;
 static constexpr uint32_t PID_SUPERVISORY_TTL_MS       = 600000UL;  // 10 min
@@ -256,18 +257,41 @@ struct PidController {
   bool        bHasStateChange     = false;
   bool        bSuppressIsense     = false;
 
-  bool        bHasFeedCorrection  = false;
-  bool        bHasTargetShift     = false;
-  float       fFeedCorrection     = 0.0f;
-  float       fTargetShift        = 0.0f;
-  uint32_t    lastFeedCorrMs      = 0;
-  uint32_t    lastTargetShiftMs   = 0;
+  bool        bHasFeedCorrection     = false;
+  bool        bHasTargetShift        = false;
+  float       fFeedCorrection        = 0.0f;
+  float       fAppliedFeedCorrection = 0.0f;
+  float       fTargetShift           = 0.0f;
+  uint32_t    lastFeedCorrMs         = 0;
+  uint32_t    lastTargetShiftMs      = 0;
 
-  void setFeedCorrection(float corrC, uint32_t nowMs) {
-    if (!std::isfinite(corrC)) return;
+  void clearSupervisory() {
+    bHasFeedCorrection = false;
+    bHasTargetShift = false;
+    fFeedCorrection = 0.0f;
+    fAppliedFeedCorrection = 0.0f;
+    fTargetShift = 0.0f;
+  }
+
+  void expireSupervisory(uint32_t nowMs) {
+    if (bHasFeedCorrection && (uint32_t)(nowMs - lastFeedCorrMs) > PID_SUPERVISORY_TTL_MS) {
+      bHasFeedCorrection = false;
+      fFeedCorrection = 0.0f;
+    }
+    if (bHasTargetShift && (uint32_t)(nowMs - lastTargetShiftMs) > PID_SUPERVISORY_TTL_MS) {
+      bHasTargetShift = false;
+      fTargetShift = 0.0f;
+    }
+  }
+
+  // Returns true only when the clamped value actually changed (not on a same-value TTL keepalive).
+  bool setFeedCorrection(float corrC, uint32_t nowMs) {
+    if (!std::isfinite(corrC)) return false;
+    const float prev = activeFeedCorrection(nowMs);
     fFeedCorrection = clampf(corrC, -PID_FEED_CORRECTION_MAX_C, PID_FEED_CORRECTION_MAX_C);
     bHasFeedCorrection = (fFeedCorrection != 0.0f);
     lastFeedCorrMs = nowMs;
+    return fabsf(fFeedCorrection - prev) > 1e-4f;
   }
 
   float activeFeedCorrection(uint32_t nowMs) const {
@@ -276,11 +300,13 @@ struct PidController {
     return fFeedCorrection;
   }
 
-  void setTargetShift(float shiftC, uint32_t nowMs) {
-    if (!std::isfinite(shiftC)) return;
+  bool setTargetShift(float shiftC, uint32_t nowMs) {
+    if (!std::isfinite(shiftC)) return false;
+    const float prev = activeTargetShift(nowMs);
     fTargetShift = clampf(shiftC, PID_TARGET_SHIFT_MIN_C, PID_TARGET_SHIFT_MAX_C);
     bHasTargetShift = (fTargetShift != 0.0f);
     lastTargetShiftMs = nowMs;
+    return fabsf(fTargetShift - prev) > 1e-4f;
   }
 
   float activeTargetShift(uint32_t nowMs) const {
@@ -318,18 +344,19 @@ struct PidController {
   }
 
   // A higher target starts a climb, or a cold room when the PID takes over. A
-  // room that gets colder later on is for the PID.
-  void updateClimb(const PidConfig &cfg, uint32_t nowMs) {
+  // room that gets colder later on is for the PID. Always uses the unshifted
+  // schedule error so a supervisory target_shift never triggers or prolongs boost.
+  void updateClimb(const PidConfig &cfg, float scheduleError, uint32_t nowMs) {
     if (!cfg.bClimb) {
       endClimb();
       return;
     }
     const float taper = climbTaper(cfg);
-    if (bHasGoal ? (cfg.fTargetTemp > fGoal + PID_CLIMB_START_C && fError > PID_CLIMB_START_C)
-                 : (fError > taper)) {
+    if (bHasGoal ? (cfg.fTargetTemp > fGoal + PID_CLIMB_START_C && scheduleError > PID_CLIMB_START_C)
+                 : (scheduleError > taper)) {
       bClimbing = true;
     }
-    if (bClimbing && fError <= PID_CLIMB_ARRIVED_C) {
+    if (bClimbing && scheduleError <= PID_CLIMB_ARRIVED_C) {
       bClimbing = false;
       bHasArrived = true;
       arrivedMs = nowMs;
@@ -338,7 +365,7 @@ struct PidController {
     fGoal = cfg.fTargetTemp;
     bHasGoal = true;
     const float most = climbBoost(cfg);
-    fBoost = bClimbing ? clampf(most * fError / taper, 0.0f, most) : 0.0f;
+    fBoost = bClimbing ? clampf(most * scheduleError / taper, 0.0f, most) : 0.0f;
   }
 
   static float climbBoost(const PidConfig &cfg) { return clampf(cfg.fClimbBoost, 0.0f, 30.0f); }
@@ -499,6 +526,7 @@ struct PidController {
       bHeating = false;
       fOutputFlow = 0.0f;
       resetIntegrator();
+      clearSupervisory();
       if (bControllingPic) {
         bControllingPic = false;
         fLastSentCs = 0.0f;
@@ -516,6 +544,7 @@ struct PidController {
       runState = PidRunState::Failsafe;
       bHeating = false;
       endClimb();
+      clearSupervisory();
       fOutputFlow = 0.0f;
       if (bControllingPic) {
         bControllingPic = false;
@@ -574,15 +603,19 @@ struct PidController {
       const float maxFlow = clampf(cfg.fMaxFlowTemp, minFlow, 80.0f);
       const float deadband = clampf(cfg.fDeadband, 0.0f, 2.0f);
 
-      const float feedCorr = activeFeedCorrection(nowMs);
+      expireSupervisory(nowMs);
+      const float targetFeedCorr = activeFeedCorrection(nowMs);
+      const float maxFeedMove = dtSec / PID_FEED_CORRECTION_SLEW_S;
+      fAppliedFeedCorrection += clampf(targetFeedCorr - fAppliedFeedCorrection, -maxFeedMove, maxFeedMove);
       const float targetShift = activeTargetShift(nowMs);
       const float activeTarget = cfg.fTargetTemp + targetShift;
       const float outsideT = isOutsideTempFresh(nowMs) ? fOutsideTemp : PID_DEFAULT_OUTSIDE_TEMP_C;
       const float deltaOut = (activeTarget > outsideT) ? (activeTarget - outsideT) : 0.0f;
-      fBaseFlow = curveOffset(cfg) + curveSlope(cfg) * deltaOut + feedCorr;
+      fBaseFlow = curveOffset(cfg) + curveSlope(cfg) * deltaOut + fAppliedFeedCorrection;
 
+      const float scheduleError = cfg.fTargetTemp - fRoomTemp;
       fError = activeTarget - fRoomTemp;
-      updateClimb(cfg, nowMs);
+      updateClimb(cfg, scheduleError, nowMs);
       fPTerm = cfg.fKp * fError;
 
       // Derivative on measurement (avoids derivative kick on setpoint steps).
@@ -671,7 +704,7 @@ struct PidController {
       }
 
       bLearning = learn && bChRun && !bLags && !bClimbing && !bHasArrived
-          && feedCorr == 0.0f && targetShift == 0.0f
+          && fabsf(fAppliedFeedCorrection) < 1e-4f && targetFeedCorr == 0.0f && targetShift == 0.0f
           && (uint32_t)(nowMs - chRunSinceMs) >= PID_LEARN_SETTLE_MS
           && isOutsideTempFresh(nowMs) && fabsf(fError) <= PID_LEARN_MAX_ERROR_C
           && preIntegralFlow > minFlow && preIntegralFlow < maxFlow

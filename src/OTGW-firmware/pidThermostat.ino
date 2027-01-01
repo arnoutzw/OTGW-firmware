@@ -381,7 +381,7 @@ static void __attribute__((noinline)) pidSendStatus()
   pidFormatFloat(settings.pid.fMinFlowTemp, 1, fMin,    sizeof(fMin));
   pidFormatFloat(settings.pid.fMaxFlowTemp, 1, fMax,    sizeof(fMax));
   pidFormatFloat(settings.pid.fDeadband,    2, fDb,     sizeof(fDb));
-  pidFormatFloat(g_pid.activeFeedCorrection(now), 2, fFeedCorr, sizeof(fFeedCorr));
+  pidFormatFloat(g_pid.fAppliedFeedCorrection,    2, fFeedCorr, sizeof(fFeedCorr));
   pidFormatFloat(g_pid.activeTargetShift(now),    2, fShift,    sizeof(fShift));
 
   const uint32_t roomAgeSec = g_pid.bHasRoomTemp ? ((uint32_t)(now - g_pid.lastRoomTempMs) / 1000UL) : 0;
@@ -446,45 +446,52 @@ void handlePidAPI(HTTPMethod method)
     }
     char val[32];
     bool updated = false;
+    bool forceStep = false;
 
-    if (extractJsonField(body, F("enabled"), val, sizeof(val)))          { updateSetting("PIDenabled", val); updated = true; }
-    if (extractJsonField(body, F("mode"), val, sizeof(val)))             { updateSetting("PIDmode", val); updated = true; }
+    if (extractJsonField(body, F("enabled"), val, sizeof(val)))          { updateSetting("PIDenabled", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("mode"), val, sizeof(val)))             { updateSetting("PIDmode", val); updated = forceStep = true; }
     if (extractJsonField(body, F("target"), val, sizeof(val))) {
       char *endp = nullptr;
       float t = strtof(val, &endp);
-      if (endp != val && std::isfinite(t)) { pidSetExternalTarget(t); updated = true; }
+      if (endp != val && std::isfinite(t)) { pidSetExternalTarget(t); updated = forceStep = true; }
     }
     for (NamedAnswer &a : g_answers) {
       if (extractJsonField(body, FPSTR(a.name), val, sizeof(val)) && pidAnswerValue(a, val)) updated = true;
     }
-    if (extractJsonField(body, F("kp"), val, sizeof(val)))               { updateSetting("PIDkp", val); updated = true; }
-    if (extractJsonField(body, F("ki"), val, sizeof(val)))               { updateSetting("PIDki", val); updated = true; }
-    if (extractJsonField(body, F("kd"), val, sizeof(val)))               { updateSetting("PIDkd", val); updated = true; }
-    if (extractJsonField(body, F("curve_slope"), val, sizeof(val)))      { updateSetting("PIDcurveslope", val); pidForgetLearned(); updated = true; }
-    if (extractJsonField(body, F("curve_offset"), val, sizeof(val)))     { updateSetting("PIDcurveoffset", val); pidForgetLearned(); updated = true; }
-    if (extractJsonField(body, F("continuous"), val, sizeof(val)))       { updateSetting("PIDcontinuous", val); updated = true; }
-    if (extractJsonField(body, F("climb"), val, sizeof(val)))            { updateSetting("PIDclimb", val); updated = true; }
-    if (extractJsonField(body, F("climb_boost"), val, sizeof(val)))      { updateSetting("PIDclimbboost", val); updated = true; }
-    if (extractJsonField(body, F("climb_taper"), val, sizeof(val)))      { updateSetting("PIDclimbtaper", val); updated = true; }
-    if (extractJsonField(body, F("learn"), val, sizeof(val)))            { updateSetting("PIDlearn", val); updated = true; }
-    if (extractJsonField(body, F("forget_learned"), val, sizeof(val)) && EVALBOOLEAN(val)) { pidForgetLearned(); updated = true; }
-    if (extractJsonField(body, F("min_flow"), val, sizeof(val)))         { updateSetting("PIDminflow", val); updated = true; }
-    if (extractJsonField(body, F("max_flow"), val, sizeof(val)))         { updateSetting("PIDmaxflow", val); updated = true; }
-    if (extractJsonField(body, F("deadband"), val, sizeof(val)))         { updateSetting("PIDdeadband", val); updated = true; }
-    if (extractJsonField(body, F("min_on_s"), val, sizeof(val)))         { updateSetting("PIDminonsec", val); updated = true; }
-    if (extractJsonField(body, F("min_off_s"), val, sizeof(val)))        { updateSetting("PIDminoffsec", val); updated = true; }
-    if (extractJsonField(body, F("sensor_timeout_s"), val, sizeof(val))) { updateSetting("PIDsensortimeout", val); updated = true; }
-    if (extractJsonField(body, F("follow_isense"), val, sizeof(val)))    { updateSetting("PIDfollowisense", val); updated = true; }
-    if (extractJsonField(body, F("sync_to_isense"), val, sizeof(val)))   { updateSetting("PIDsynctoisense", val); updated = true; }
+    if (extractJsonField(body, F("kp"), val, sizeof(val)))               { updateSetting("PIDkp", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("ki"), val, sizeof(val)))               { updateSetting("PIDki", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("kd"), val, sizeof(val)))               { updateSetting("PIDkd", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("curve_slope"), val, sizeof(val)))      { updateSetting("PIDcurveslope", val); pidForgetLearned(); updated = forceStep = true; }
+    if (extractJsonField(body, F("curve_offset"), val, sizeof(val)))     { updateSetting("PIDcurveoffset", val); pidForgetLearned(); updated = forceStep = true; }
+    if (extractJsonField(body, F("continuous"), val, sizeof(val)))       { updateSetting("PIDcontinuous", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("climb"), val, sizeof(val)))            { updateSetting("PIDclimb", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("climb_boost"), val, sizeof(val)))      { updateSetting("PIDclimbboost", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("climb_taper"), val, sizeof(val)))      { updateSetting("PIDclimbtaper", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("learn"), val, sizeof(val)))            { updateSetting("PIDlearn", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("forget_learned"), val, sizeof(val)) && EVALBOOLEAN(val)) { pidForgetLearned(); updated = forceStep = true; }
+    if (extractJsonField(body, F("min_flow"), val, sizeof(val)))         { updateSetting("PIDminflow", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("max_flow"), val, sizeof(val)))         { updateSetting("PIDmaxflow", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("deadband"), val, sizeof(val)))         { updateSetting("PIDdeadband", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("min_on_s"), val, sizeof(val)))         { updateSetting("PIDminonsec", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("min_off_s"), val, sizeof(val)))        { updateSetting("PIDminoffsec", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("sensor_timeout_s"), val, sizeof(val))) { updateSetting("PIDsensortimeout", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("follow_isense"), val, sizeof(val)))    { updateSetting("PIDfollowisense", val); updated = forceStep = true; }
+    if (extractJsonField(body, F("sync_to_isense"), val, sizeof(val)))   { updateSetting("PIDsynctoisense", val); updated = forceStep = true; }
     if (extractJsonField(body, F("feed_correction"), val, sizeof(val))) {
       char *endp = nullptr;
       float v = strtof(val, &endp);
-      if (endp != val && std::isfinite(v)) { g_pid.setFeedCorrection(v, millis()); updated = true; }
+      if (endp != val && std::isfinite(v)) {
+        if (g_pid.setFeedCorrection(v, millis())) forceStep = true;
+        updated = true;
+      }
     }
     if (extractJsonField(body, F("target_shift"), val, sizeof(val))) {
       char *endp = nullptr;
       float v = strtof(val, &endp);
-      if (endp != val && std::isfinite(v)) { g_pid.setTargetShift(v, millis()); updated = true; }
+      if (endp != val && std::isfinite(v)) {
+        if (g_pid.setTargetShift(v, millis())) forceStep = true;
+        updated = true;
+      }
     }
 
     if (!updated) {
@@ -492,8 +499,10 @@ void handlePidAPI(HTTPMethod method)
       return;
     }
 
-    g_pidForceStep = true;
-    handlePidThermostat();
+    if (forceStep) {
+      g_pidForceStep = true;
+      handlePidThermostat();
+    }
     pidSendStatus();
     return;
   }
