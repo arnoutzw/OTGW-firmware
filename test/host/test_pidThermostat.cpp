@@ -776,6 +776,60 @@ static void test_climb_details() {
   printf("test_climb_details passed\n");
 }
 
+static void test_supervisory_controls() {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.bModeHeat = true;
+  cfg.bLearnCurve = true;
+  cfg.bClimb = true;
+  cfg.fTargetTemp = 20.0f;
+  cfg.fCurveSlope = 0.8f;
+  cfg.fCurveOffset = 20.0f;
+  cfg.fKp = 2.0f;
+  cfg.fKi = 0.0f;
+
+  PidController pid;
+  uint32_t t = 10000;
+  pid.onRoomTemp(20.0f, t);
+  pid.onOutsideTemp(5.0f, t);
+  pid.onBoilerTemp(32.0f, t);
+  pid.onSlaveStatus(0x02);
+  pid.step(cfg, t, true);
+  assert(!pid.bClimbing);
+  const float basePlain = pid.fBaseFlow;
+
+  // Bounded feed_correction adds to base flow and clamps to [-3, +3].
+  pid.setFeedCorrection(5.0f, t);
+  assert(approx(pid.activeFeedCorrection(t), 3.0f));
+  pid.step(cfg, t + 10000, true);
+  assert(approx(pid.fBaseFlow, basePlain + 3.0f));
+  assert(!pid.bLearning);
+
+  // target_shift clamps to [-0.15, +0.30], shifts both base flow and error,
+  // does not trigger climb boost, and pauses native learning.
+  pid.setFeedCorrection(0.0f, t + 10000);
+  pid.setTargetShift(1.0f, t + 10000);
+  assert(approx(pid.activeTargetShift(t + 10000), 0.30f));
+  pid.onRoomTemp(20.0f, t + 20000);
+  pid.onOutsideTemp(5.0f, t + 20000);
+  pid.step(cfg, t + 20000, true);
+  assert(approx(pid.fError, 0.30f));
+  assert(approx(pid.fBaseFlow, basePlain + 0.8f * 0.30f));
+  assert(!pid.bClimbing);
+  assert(approx(pid.fBoost, 0.0f));
+  assert(!pid.bLearning);
+
+  // Negative target_shift clamps to -0.15.
+  pid.setTargetShift(-1.0f, t + 20000);
+  assert(approx(pid.activeTargetShift(t + 20000), -0.15f));
+
+  // TTL expiry automatically clears both supervisory inputs.
+  const uint32_t afterTtl = t + 20000 + PID_SUPERVISORY_TTL_MS + 1;
+  assert(approx(pid.activeFeedCorrection(afterTtl), 0.0f));
+  assert(approx(pid.activeTargetShift(afterTtl), 0.0f));
+  printf("test_supervisory_controls passed\n");
+}
+
 int main() {
   test_disabled_by_default();
   test_failsafe_without_room_temp();
@@ -798,6 +852,7 @@ int main() {
   test_climb_beats_the_curve();
   test_learning_waits();
   test_learning_converges();
+  test_supervisory_controls();
   printf("ALL PID THERMOSTAT TESTS PASSED!\n");
   return 0;
 }
