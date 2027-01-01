@@ -798,35 +798,51 @@ static void test_supervisory_controls() {
   assert(!pid.bClimbing);
   const float basePlain = pid.fBaseFlow;
 
-  // Bounded feed_correction adds to base flow and clamps to [-3, +3].
-  pid.setFeedCorrection(5.0f, t);
-  assert(approx(pid.activeFeedCorrection(t), 3.0f));
+  // Bounded feed_correction clamps to [-3, +3], slews smoothly, and same-value keepalive returns false.
+  assert(pid.setFeedCorrection(5.0f, t));
+  assert(!pid.setFeedCorrection(5.0f, t + 1000));
+  assert(approx(pid.activeFeedCorrection(t + 1000), 3.0f));
   pid.step(cfg, t + 10000, true);
-  assert(approx(pid.fBaseFlow, basePlain + 3.0f));
+  assert(pid.fAppliedFeedCorrection > 0.0f && pid.fAppliedFeedCorrection < 0.05f);
+  assert(approx(pid.fBaseFlow, basePlain + pid.fAppliedFeedCorrection, 0.005f));
   assert(!pid.bLearning);
 
   // target_shift clamps to [-0.15, +0.30], shifts both base flow and error,
-  // does not trigger climb boost, and pauses native learning.
-  pid.setFeedCorrection(0.0f, t + 10000);
-  pid.setTargetShift(1.0f, t + 10000);
-  assert(approx(pid.activeTargetShift(t + 10000), 0.30f));
-  pid.onRoomTemp(20.0f, t + 20000);
-  pid.onOutsideTemp(5.0f, t + 20000);
-  pid.step(cfg, t + 20000, true);
-  assert(approx(pid.fError, 0.30f));
-  assert(approx(pid.fBaseFlow, basePlain + 0.8f * 0.30f));
-  assert(!pid.bClimbing);
-  assert(approx(pid.fBoost, 0.0f));
-  assert(!pid.bLearning);
+  // does not trigger climb boost even on cold start with room 0.30 below target,
+  // and pauses native learning.
+  PidController cold;
+  cold.onRoomTemp(19.70f, t);
+  cold.onOutsideTemp(5.0f, t);
+  cold.onBoilerTemp(32.0f, t);
+  cold.onSlaveStatus(0x02);
+  assert(cold.setTargetShift(1.0f, t));
+  assert(!cold.setTargetShift(1.0f, t + 1000));
+  assert(approx(cold.activeTargetShift(t + 1000), 0.30f));
+  cold.step(cfg, t + 10000, true);
+  assert(approx(cold.fError, 0.60f, 0.005f)); // 20.30 - 19.70
+  assert(approx(cold.fBaseFlow, basePlain + 0.8f * 0.30f, 0.005f));
+  assert(!cold.bClimbing); // unshifted scheduleError 0.30 <= taper 0.50
+  assert(approx(cold.fBoost, 0.0f));
+  assert(!cold.bLearning);
 
   // Negative target_shift clamps to -0.15.
-  pid.setTargetShift(-1.0f, t + 20000);
-  assert(approx(pid.activeTargetShift(t + 20000), -0.15f));
+  assert(cold.setTargetShift(-1.0f, t + 20000));
+  assert(approx(cold.activeTargetShift(t + 20000), -0.15f));
 
-  // TTL expiry automatically clears both supervisory inputs.
+  // TTL expiry clears internal flags so a 49.7-day rollover cannot resurrect stale values.
   const uint32_t afterTtl = t + 20000 + PID_SUPERVISORY_TTL_MS + 1;
-  assert(approx(pid.activeFeedCorrection(afterTtl), 0.0f));
-  assert(approx(pid.activeTargetShift(afterTtl), 0.0f));
+  cold.expireSupervisory(afterTtl);
+  assert(!cold.bHasTargetShift);
+  assert(approx(cold.activeTargetShift(afterTtl), 0.0f));
+  assert(approx(cold.activeTargetShift(t + 20000), 0.0f)); // even if millis wrapped back
+
+  // Disabling clears all supervisory state immediately.
+  assert(cold.setFeedCorrection(2.0f, t + 30000));
+  assert(cold.setTargetShift(0.15f, t + 30000));
+  cfg.bEnabled = false;
+  cold.step(cfg, t + 40000, true);
+  assert(!cold.bHasFeedCorrection && !cold.bHasTargetShift);
+  assert(approx(cold.fAppliedFeedCorrection, 0.0f));
   printf("test_supervisory_controls passed\n");
 }
 
