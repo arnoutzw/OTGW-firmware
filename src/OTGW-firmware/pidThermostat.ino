@@ -349,7 +349,7 @@ bool handlePidMQTTCommand(const char *subcmd, const char *payload)
 static void __attribute__((noinline)) pidSendStatus()
 {
   const uint32_t now = millis();
-  char buf[1152];
+  char buf[1280];
   char answers[128] = "";
   for (const NamedAnswer &a : g_answers) {
     char num[12];
@@ -358,7 +358,7 @@ static void __attribute__((noinline)) pidSendStatus()
     snprintf_P(answers + used, sizeof(answers) - used, PSTR("\"%s\":%s,"), a.name, num);
   }
   char fTarget[10], fRoom[10], fOut[10], fBase[10], fP[10], fI[10], fD[10], fFlow[10];
-  char fKp[10], fKi[10], fKd[10], fSlope[10], fOffset[10], fMin[10], fMax[10], fDb[10], fLSlope[12], fLOffset[12], fBoost[10], fClimbBoost[10], fClimbTaper[10];
+  char fKp[10], fKi[10], fKd[10], fSlope[10], fOffset[10], fMin[10], fMax[10], fDb[10], fLSlope[12], fLOffset[12], fBoost[10], fClimbBoost[10], fClimbTaper[10], fFeedCorr[10], fShift[10];
 
   pidFormatFloat(settings.pid.fTargetTemp,  1, fTarget, sizeof(fTarget));
   pidFormatFloat(g_pid.fRoomTemp,           2, fRoom,   sizeof(fRoom));
@@ -381,6 +381,8 @@ static void __attribute__((noinline)) pidSendStatus()
   pidFormatFloat(settings.pid.fMinFlowTemp, 1, fMin,    sizeof(fMin));
   pidFormatFloat(settings.pid.fMaxFlowTemp, 1, fMax,    sizeof(fMax));
   pidFormatFloat(settings.pid.fDeadband,    2, fDb,     sizeof(fDb));
+  pidFormatFloat(g_pid.activeFeedCorrection(now), 2, fFeedCorr, sizeof(fFeedCorr));
+  pidFormatFloat(g_pid.activeTargetShift(now),    2, fShift,    sizeof(fShift));
 
   const uint32_t roomAgeSec = g_pid.bHasRoomTemp ? ((uint32_t)(now - g_pid.lastRoomTempMs) / 1000UL) : 0;
 
@@ -396,6 +398,7 @@ static void __attribute__((noinline)) pidSendStatus()
          "\"curve_slope\":%s,\"curve_offset\":%s,"
          "\"continuous\":%s,\"learn\":%s,\"learning\":%s,\"learned_slope\":%s,\"learned_offset\":%s,"
          "\"climb\":%s,\"climb_boost\":%s,\"climb_taper\":%s,\"climbing\":%s,\"boost\":%s,"
+         "\"feed_correction\":%s,\"target_shift\":%s,"
          "\"min_flow\":%s,\"max_flow\":%s,\"deadband\":%s,"
          "\"min_on_s\":%u,\"min_off_s\":%u,\"sensor_timeout_s\":%u}}"),
     settings.pid.bEnabled ? "true" : "false",
@@ -417,6 +420,7 @@ static void __attribute__((noinline)) pidSendStatus()
     g_pid.bLearning ? "true" : "false",
     fLSlope, fLOffset,
     settings.pid.bClimb ? "true" : "false", fClimbBoost, fClimbTaper, g_pid.bClimbing ? "true" : "false", fBoost,
+    fFeedCorr, fShift,
     fMin, fMax, fDb,
     (unsigned)settings.pid.iMinOnSec,
     (unsigned)settings.pid.iMinOffSec,
@@ -472,6 +476,16 @@ void handlePidAPI(HTTPMethod method)
     if (extractJsonField(body, F("sensor_timeout_s"), val, sizeof(val))) { updateSetting("PIDsensortimeout", val); updated = true; }
     if (extractJsonField(body, F("follow_isense"), val, sizeof(val)))    { updateSetting("PIDfollowisense", val); updated = true; }
     if (extractJsonField(body, F("sync_to_isense"), val, sizeof(val)))   { updateSetting("PIDsynctoisense", val); updated = true; }
+    if (extractJsonField(body, F("feed_correction"), val, sizeof(val))) {
+      char *endp = nullptr;
+      float v = strtof(val, &endp);
+      if (endp != val && std::isfinite(v)) { g_pid.setFeedCorrection(v, millis()); updated = true; }
+    }
+    if (extractJsonField(body, F("target_shift"), val, sizeof(val))) {
+      char *endp = nullptr;
+      float v = strtof(val, &endp);
+      if (endp != val && std::isfinite(v)) { g_pid.setTargetShift(v, millis()); updated = true; }
+    }
 
     if (!updated) {
       sendApiError(400, F("No recognized PID fields in JSON body"));
