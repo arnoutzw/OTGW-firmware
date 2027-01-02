@@ -891,12 +891,80 @@ static void test_identification_lease() {
   pid.onRoomTemp(19.0f,t+6000);
   pid.onIsenseTrSet(cfg,19.0f,t+6000);
   assert(pid.startIdentification(cfg,1900,10,t+6000,3000));
-  assert(pid.onIsenseTrSet(cfg,19.5f,t+6001));
+  // Unchanged iSense report must NOT cancel an active identification lease.
+  assert(!pid.onIsenseTrSet(cfg,19.0f,t+6001));
+  assert(pid.bIdentificationActive);
+  assert(!pid.onIsenseTrSet(cfg,19.03f,t+6002));
+  assert(pid.bIdentificationActive);
+  // Changed iSense report cancels identification.
+  assert(pid.onIsenseTrSet(cfg,19.5f,t+6003));
   assert(!pid.bIdentificationActive);
-  assert(pid.startIdentification(cfg,1950,10,t+6002,3000));
+
+  // Same-base/same-shift renewal within short TTL with expiry check (across rollover).
+  pid.onRoomTemp(19.5f,t+6004);
+  assert(pid.startIdentification(cfg,1950,10,t+6004,3000));
+  assert(!pid.renewIdentification(cfg,1950,-10,t+7000,3000)); // different shift
+  assert(!pid.renewIdentification(cfg,1900,10,t+7000,3000));  // different expected base
+  assert(!pid.renewIdentification(cfg,1950,10,t+7000,0));     // zero TTL
+  assert(!pid.renewIdentification(cfg,1950,10,t+7000,PID_IDENTIFICATION_MAX_TTL_MS+1)); // over short TTL
+  assert(pid.renewIdentification(cfg,1950,10,t+8500,3000));   // extends to t+11500
+  pid.onRoomTemp(19.5f,t+11499);
+  pid.step(cfg,t+11499,true);
+  assert(pid.bIdentificationActive && approx(pid.fError,.10f,.001f));
+  // Renewal after expiry must fail and clear the lease.
+  assert(!pid.renewIdentification(cfg,1950,10,t+11500,3000));
+  assert(!pid.bIdentificationActive);
+
+  // Deny lease grants during iSense sync suppression window, allow after window expires.
+  cfg.bSyncToIsense = true;
+  pid.onExternalTargetSet(cfg, 19.0f, t+12000);
+  pid.onRoomTemp(19.0f, t+12000);
+  pid.step(cfg, t+12000, true);
+  assert(!pid.startIdentification(cfg, 1900, 10, t+12001, 3000));
+  assert(!pid.startIdentification(cfg, 1900, 10, t+12000+PID_ISENSE_SYNC_SUPPRESS_MS-1, 3000));
+  const uint32_t afterSuppress = t + 12000 + PID_ISENSE_SYNC_SUPPRESS_MS;
+  pid.onRoomTemp(19.0f, afterSuppress);
+  assert(pid.startIdentification(cfg, 1900, 10, afterSuppress, 3000));
+  assert(pid.bIdentificationActive);
+
+  // Explicit mutual exclusion in guardIdentification (direct supervisory state cancels lease).
+  pid.bHasTargetShift = true;
+  pid.fTargetShift = 0.10f;
+  pid.lastTargetShiftMs = afterSuppress;
+  pid.step(cfg, afterSuppress+10, true);
+  assert(!pid.bIdentificationActive);
+  pid.clearSupervisory();
+
+  assert(pid.startIdentification(cfg, 1900, 10, afterSuppress+20, 3000));
+  pid.bHasFeedCorrection = true;
+  pid.fFeedCorrection = 0.5f;
+  pid.lastFeedCorrMs = afterSuppress+20;
+  pid.guardIdentification(cfg, afterSuppress+25);
+  assert(!pid.bIdentificationActive);
+  pid.clearSupervisory();
+
+  assert(pid.startIdentification(cfg, 1900, 10, afterSuppress+30, 3000));
+  pid.fAppliedFeedCorrection = 0.25f;
+  pid.guardIdentification(cfg, afterSuppress+35);
+  assert(!pid.bIdentificationActive);
+  pid.clearSupervisory();
+
+  // DHW active cancels identification.
+  assert(pid.startIdentification(cfg, 1900, 10, afterSuppress+40, 3000));
   pid.onSlaveStatus(0x04);
-  pid.step(cfg,t+6003);
+  pid.step(cfg, afterSuppress+45);
   assert(!pid.bIdentificationActive);
+
+  // Preserve 18-20 C bounds on start and renewal.
+  pid.onSlaveStatus(0x02);
+  cfg.fTargetTemp = 18.0f;
+  pid.onRoomTemp(18.0f, afterSuppress+50);
+  assert(!pid.startIdentification(cfg, 1800, -1, afterSuppress+50, 3000));
+  assert(pid.startIdentification(cfg, 1800, 10, afterSuppress+50, 3000));
+  cfg.fTargetTemp = 17.9f;
+  assert(!pid.renewIdentification(cfg, 1790, 10, afterSuppress+55, 3000));
+  assert(!pid.bIdentificationActive);
+
   assert(!PidController{}.bIdentificationActive);
 }
 
