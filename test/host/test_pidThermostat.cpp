@@ -862,8 +862,8 @@ static void test_identification_lease() {
   pid.step(cfg, t, true);
   assert(pid.bControllingPic);
 
-  assert(!pid.startIdentification(cfg, 1800, -1, t, 3000));
-  assert(!pid.startIdentification(cfg, 1800, 16, t, 3000));
+  assert(!pid.startIdentification(cfg, 1800, -101, t, 3000));
+  assert(!pid.startIdentification(cfg, 1800, 151, t, 3000));
   assert(!pid.startIdentification(cfg, 1850, 10, t, 3000));
   assert(!pid.startIdentification(cfg, 1800, 10, t, 0));
   assert(!pid.startIdentification(cfg, 1800, 10, t, 600001));
@@ -878,7 +878,7 @@ static void test_identification_lease() {
 
   cfg.fTargetTemp = 20.0f;
   pid.onRoomTemp(20.0f, t+5000);
-  assert(!pid.startIdentification(cfg, 2000, 1, t+5000, 3000));
+  assert(!pid.startIdentification(cfg, 2000, 101, t+5000, 3000));
   assert(pid.startIdentification(cfg, 2000, -10, t+5000, 3000));
   pid.onExternalTargetSet(cfg,20.0f,t+5001);
   assert(!pid.bIdentificationActive); // even an explicit same-target write
@@ -955,16 +955,24 @@ static void test_identification_lease() {
   pid.step(cfg, afterSuppress+45);
   assert(!pid.bIdentificationActive);
 
-  // Preserve 18-20 C bounds on start and renewal.
+  // Preserve 17–21 C bounds on start and renewal.
   pid.onSlaveStatus(0x02);
-  cfg.fTargetTemp = 18.0f;
-  pid.onRoomTemp(18.0f, afterSuppress+50);
-  assert(!pid.startIdentification(cfg, 1800, -1, afterSuppress+50, 3000));
-  assert(pid.startIdentification(cfg, 1800, 10, afterSuppress+50, 3000));
+  cfg.fTargetTemp = 17.0f;
+  pid.onRoomTemp(17.0f, afterSuppress+50);
+  assert(!pid.startIdentification(cfg, 1700, -1, afterSuppress+50, 3000));
+  assert(pid.startIdentification(cfg, 1700, 150, afterSuppress+50, 3000));
   cfg.fTargetTemp = 17.9f;
-  assert(!pid.renewIdentification(cfg, 1790, 10, afterSuppress+55, 3000));
+  assert(!pid.renewIdentification(cfg, 1790, 150, afterSuppress+55, 3000));
   assert(!pid.bIdentificationActive);
 
+  cfg.fTargetTemp = 21.0f;
+  assert(pid.validIdentificationTarget(cfg, 2100, -150));
+  assert(!pid.validIdentificationTarget(cfg, 2100, 1));
+  cfg.fTargetTemp = 19.0f;
+  assert(pid.validIdentificationTarget(cfg, 1900, 150));
+  assert(pid.validIdentificationTarget(cfg, 1900, -150));
+  assert(!pid.validIdentificationTarget(cfg, 1900, 151));
+  assert(!pid.validIdentificationTarget(cfg, 1900, -151));
   assert(!PidController{}.bIdentificationActive);
 }
 

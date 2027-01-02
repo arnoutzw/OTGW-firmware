@@ -286,12 +286,12 @@ struct PidController {
 
   bool validIdentificationTarget(const PidConfig &cfg, int16_t expectedBaseCenti,
                                  int16_t shiftCenti) const {
-    if (shiftCenti < -15 || shiftCenti > 15) return false;
+    if (!std::isfinite(cfg.fTargetTemp) || shiftCenti < -150 || shiftCenti > 150) return false;
     const int32_t baseCenti = lroundf(cfg.fTargetTemp * 100.0f);
     const int32_t shiftedCenti = baseCenti + shiftCenti;
-    if (baseCenti != expectedBaseCenti || shiftedCenti < 1800 || shiftedCenti > 2000) return false;
+    if (baseCenti != expectedBaseCenti || shiftedCenti < 1700 || shiftedCenti > 2100) return false;
     const float effective = cfg.fTargetTemp + (float)shiftCenti / 100.0f;
-    return effective >= 18.0f && effective <= 20.0f;
+    return effective >= 17.0f && effective <= 21.0f;
   }
 
   bool canIdentify(const PidConfig &cfg, uint32_t nowMs) const {
@@ -299,7 +299,7 @@ struct PidController {
         isRoomTempFresh(cfg, nowMs) && !bDhwActive && !bClimbing &&
         !isIsenseSuppressed(nowMs) &&
         (!cfg.bClimb || (bHasGoal && fGoal == cfg.fTargetTemp)) &&
-        cfg.fTargetTemp >= 18.0f && cfg.fTargetTemp <= 20.0f;
+        std::isfinite(cfg.fTargetTemp) && cfg.fTargetTemp >= 17.0f && cfg.fTargetTemp <= 21.0f;
   }
 
   bool startIdentification(const PidConfig &cfg, int16_t expectedBaseCenti,
