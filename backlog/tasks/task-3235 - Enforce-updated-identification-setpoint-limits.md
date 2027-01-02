@@ -1,15 +1,23 @@
 ---
 id: TASK-3235
 title: Enforce updated identification setpoint limits
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@codex'
 created_date: '2027-01-02T08:46:15Z'
+updated_date: '2027-01-02T08:46:22Z'
+field_updated_at:
+  status: '2027-01-02T08:46:22.000Z'
+  assignee: '2027-01-02T08:46:22.000Z'
 labels: []
 dependencies: []
 ordinal: 264000
 workflow_history:
   - at: '2027-01-02T08:46:16Z'
     status: To Do
+  - at: '2027-01-02T08:46:22Z'
+    from: To Do
+    status: In Progress
 ---
 
 ## Description
