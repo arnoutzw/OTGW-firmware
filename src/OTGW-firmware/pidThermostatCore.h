@@ -51,6 +51,7 @@ static constexpr float    PID_FEED_CORRECTION_SLEW_S   = 300.0f;    // max 1 °C
 static constexpr float    PID_TARGET_SHIFT_MIN_C       = -0.15f;
 static constexpr float    PID_TARGET_SHIFT_MAX_C       = 0.30f;
 static constexpr uint32_t PID_SUPERVISORY_TTL_MS       = 600000UL;  // 10 min
+static constexpr uint32_t PID_IDENTIFICATION_MAX_TTL_MS = 600000UL; // 10 min
 
 // A heat pump that is stopped can stay off for about an hour, so short dips
 // in the demand must not reach it.
@@ -273,27 +274,41 @@ struct PidController {
   uint32_t identificationStartedMs = 0;
   uint32_t identificationDurationMs = 0;
 
+  bool isIsenseSuppressed(uint32_t nowMs) const {
+    return bSuppressIsense && (int32_t)(nowMs - ignoreIsenseUntilMs) < 0;
+  }
+
+  bool hasSupervisoryConflict(uint32_t nowMs) const {
+    return activeTargetShift(nowMs) != 0.0f ||
+           activeFeedCorrection(nowMs) != 0.0f ||
+           fAppliedFeedCorrection != 0.0f;
+  }
+
+  bool validIdentificationTarget(const PidConfig &cfg, int16_t expectedBaseCenti,
+                                 int16_t shiftCenti) const {
+    if (shiftCenti < -15 || shiftCenti > 15) return false;
+    const int32_t baseCenti = lroundf(cfg.fTargetTemp * 100.0f);
+    const int32_t shiftedCenti = baseCenti + shiftCenti;
+    if (baseCenti != expectedBaseCenti || shiftedCenti < 1800 || shiftedCenti > 2000) return false;
+    const float effective = cfg.fTargetTemp + (float)shiftCenti / 100.0f;
+    return effective >= 18.0f && effective <= 20.0f;
+  }
+
   bool canIdentify(const PidConfig &cfg, uint32_t nowMs) const {
     return cfg.bEnabled && cfg.bModeHeat && bControllingPic &&
         isRoomTempFresh(cfg, nowMs) && !bDhwActive && !bClimbing &&
+        !isIsenseSuppressed(nowMs) &&
         (!cfg.bClimb || (bHasGoal && fGoal == cfg.fTargetTemp)) &&
         cfg.fTargetTemp >= 18.0f && cfg.fTargetTemp <= 20.0f;
   }
 
   bool startIdentification(const PidConfig &cfg, int16_t expectedBaseCenti,
                            int16_t shiftCenti, uint32_t nowMs, uint32_t durationMs) {
-    constexpr uint32_t maxDurationMs = 10u * 60u * 1000u;
+    guardIdentification(cfg, nowMs);
     if (bIdentificationActive || !canIdentify(cfg, nowMs) ||
-        durationMs == 0 || durationMs > maxDurationMs ||
-        shiftCenti < -15 || shiftCenti > 15 ||
-        activeTargetShift(nowMs) != 0.0f || activeFeedCorrection(nowMs) != 0.0f ||
-        fAppliedFeedCorrection != 0.0f) return false;
-
-    const int32_t baseCenti = lroundf(cfg.fTargetTemp * 100.0f);
-    const int32_t shiftedCenti = baseCenti + shiftCenti;
-    if (baseCenti != expectedBaseCenti || shiftedCenti < 1800 || shiftedCenti > 2000) return false;
-    const float effective = cfg.fTargetTemp + (float)shiftCenti / 100.0f;
-    if (effective < 18.0f || effective > 20.0f) return false;
+        durationMs == 0 || durationMs > PID_IDENTIFICATION_MAX_TTL_MS ||
+        hasSupervisoryConflict(nowMs) ||
+        !validIdentificationTarget(cfg, expectedBaseCenti, shiftCenti)) return false;
 
     identificationBase = cfg.fTargetTemp;
     identificationShiftCenti = shiftCenti;
@@ -301,6 +316,19 @@ struct PidController {
     identificationDurationMs = durationMs;
     bIdentificationActive = true;
     lastComputeMs = 0;
+    return true;
+  }
+
+  bool renewIdentification(const PidConfig &cfg, int16_t expectedBaseCenti,
+                           int16_t shiftCenti, uint32_t nowMs, uint32_t durationMs) {
+    guardIdentification(cfg, nowMs);
+    if (!bIdentificationActive ||
+        durationMs == 0 || durationMs > PID_IDENTIFICATION_MAX_TTL_MS ||
+        shiftCenti != identificationShiftCenti ||
+        !validIdentificationTarget(cfg, expectedBaseCenti, shiftCenti)) return false;
+
+    identificationStartedMs = nowMs;
+    identificationDurationMs = durationMs;
     return true;
   }
 
@@ -312,8 +340,12 @@ struct PidController {
   }
 
   void guardIdentification(const PidConfig &cfg, uint32_t nowMs) {
+    if (bSuppressIsense && (int32_t)(nowMs - ignoreIsenseUntilMs) >= 0) {
+      bSuppressIsense = false;
+    }
     if (!bIdentificationActive) return;
     if (!canIdentify(cfg, nowMs) || cfg.fTargetTemp != identificationBase ||
+        hasSupervisoryConflict(nowMs) ||
         (uint32_t)(nowMs - identificationStartedMs) >= identificationDurationMs) {
       stopIdentification();
     }
