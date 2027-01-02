@@ -265,7 +265,62 @@ struct PidController {
   uint32_t    lastFeedCorrMs         = 0;
   uint32_t    lastTargetShiftMs      = 0;
 
+  // Identification is RAM only. A future command transport must bind grants
+  // to a boot session and reject replay; this core has no external endpoint.
+  bool bIdentificationActive = false;
+  float identificationBase = 0.0f;
+  int16_t identificationShiftCenti = 0;
+  uint32_t identificationStartedMs = 0;
+  uint32_t identificationDurationMs = 0;
+
+  bool canIdentify(const PidConfig &cfg, uint32_t nowMs) const {
+    return cfg.bEnabled && cfg.bModeHeat && bControllingPic &&
+        isRoomTempFresh(cfg, nowMs) && !bDhwActive && !bClimbing &&
+        (!cfg.bClimb || (bHasGoal && fGoal == cfg.fTargetTemp)) &&
+        cfg.fTargetTemp >= 18.0f && cfg.fTargetTemp <= 20.0f;
+  }
+
+  bool startIdentification(const PidConfig &cfg, int16_t expectedBaseCenti,
+                           int16_t shiftCenti, uint32_t nowMs, uint32_t durationMs) {
+    constexpr uint32_t maxDurationMs = 10u * 60u * 1000u;
+    if (bIdentificationActive || !canIdentify(cfg, nowMs) ||
+        durationMs == 0 || durationMs > maxDurationMs ||
+        shiftCenti < -15 || shiftCenti > 15 ||
+        activeTargetShift(nowMs) != 0.0f || activeFeedCorrection(nowMs) != 0.0f ||
+        fAppliedFeedCorrection != 0.0f) return false;
+
+    const int32_t baseCenti = lroundf(cfg.fTargetTemp * 100.0f);
+    const int32_t shiftedCenti = baseCenti + shiftCenti;
+    if (baseCenti != expectedBaseCenti || shiftedCenti < 1800 || shiftedCenti > 2000) return false;
+    const float effective = cfg.fTargetTemp + (float)shiftCenti / 100.0f;
+    if (effective < 18.0f || effective > 20.0f) return false;
+
+    identificationBase = cfg.fTargetTemp;
+    identificationShiftCenti = shiftCenti;
+    identificationStartedMs = nowMs;
+    identificationDurationMs = durationMs;
+    bIdentificationActive = true;
+    lastComputeMs = 0;
+    return true;
+  }
+
+  void stopIdentification() {
+    if (!bIdentificationActive) return;
+    bIdentificationActive = false;
+    identificationShiftCenti = 0;
+    lastComputeMs = 0;
+  }
+
+  void guardIdentification(const PidConfig &cfg, uint32_t nowMs) {
+    if (!bIdentificationActive) return;
+    if (!canIdentify(cfg, nowMs) || cfg.fTargetTemp != identificationBase ||
+        (uint32_t)(nowMs - identificationStartedMs) >= identificationDurationMs) {
+      stopIdentification();
+    }
+  }
+
   void clearSupervisory() {
+    stopIdentification();
     bHasFeedCorrection = false;
     bHasTargetShift = false;
     fFeedCorrection = 0.0f;
@@ -286,7 +341,7 @@ struct PidController {
 
   // Returns true only when the clamped value actually changed (not on a same-value TTL keepalive).
   bool setFeedCorrection(float corrC, uint32_t nowMs) {
-    if (!std::isfinite(corrC)) return false;
+    if (!std::isfinite(corrC) || bIdentificationActive) return false;
     const float prev = activeFeedCorrection(nowMs);
     fFeedCorrection = clampf(corrC, -PID_FEED_CORRECTION_MAX_C, PID_FEED_CORRECTION_MAX_C);
     bHasFeedCorrection = (fFeedCorrection != 0.0f);
@@ -301,7 +356,7 @@ struct PidController {
   }
 
   bool setTargetShift(float shiftC, uint32_t nowMs) {
-    if (!std::isfinite(shiftC)) return false;
+    if (!std::isfinite(shiftC) || bIdentificationActive) return false;
     const float prev = activeTargetShift(nowMs);
     fTargetShift = clampf(shiftC, PID_TARGET_SHIFT_MIN_C, PID_TARGET_SHIFT_MAX_C);
     bHasTargetShift = (fTargetShift != 0.0f);
@@ -457,6 +512,7 @@ struct PidController {
   // Arms suppression window if bSyncToIsense will send TT= so the iSense
   // clear-before-set 42 s fallback blip is not misread as a manual dial turn.
   void onExternalTargetSet(PidConfig &cfg, float targetC, uint32_t nowMs) {
+    stopIdentification();
     cfg.fTargetTemp = clampf(roundTenth(targetC), 12.0f, 30.0f);
     if (cfg.bSyncToIsense) {
       bSuppressIsense = true;
@@ -491,6 +547,7 @@ struct PidController {
     }
 
     fLastIsenseTrSet = trSetC;
+    stopIdentification();
     if (!cfg.bFollowIsense) return false;
 
     const float clamped = clampf(roundTenth(trSetC), 12.0f, 30.0f);
@@ -517,6 +574,7 @@ struct PidController {
   // Changes only the learned correction in cfg.
   PidStepResult step(PidConfig &cfg, uint32_t nowMs, bool forceImmediate = false) {
     PidStepResult out;
+    guardIdentification(cfg, nowMs);
     bLearning = bLearning && cfg.bEnabled && cfg.bModeHeat && cfg.bLearnCurve && bHeating;
     const PidRunState prevRunState = runState;
 
@@ -607,7 +665,8 @@ struct PidController {
       const float targetFeedCorr = activeFeedCorrection(nowMs);
       const float maxFeedMove = dtSec / PID_FEED_CORRECTION_SLEW_S;
       fAppliedFeedCorrection += clampf(targetFeedCorr - fAppliedFeedCorrection, -maxFeedMove, maxFeedMove);
-      const float targetShift = activeTargetShift(nowMs);
+      const float targetShift = bIdentificationActive ?
+          (float)identificationShiftCenti / 100.0f : activeTargetShift(nowMs);
       const float activeTarget = cfg.fTargetTemp + targetShift;
       const float outsideT = isOutsideTempFresh(nowMs) ? fOutsideTemp : PID_DEFAULT_OUTSIDE_TEMP_C;
       const float deltaOut = (activeTarget > outsideT) ? (activeTarget - outsideT) : 0.0f;
@@ -703,7 +762,7 @@ struct PidController {
         fITerm = clampf(fITerm + ki * fError * dtSec, low, PID_INTEGRAL_CLAMP_C);
       }
 
-      bLearning = learn && bChRun && !bLags && !bClimbing && !bHasArrived
+      bLearning = learn && !bIdentificationActive && bChRun && !bLags && !bClimbing && !bHasArrived
           && fabsf(fAppliedFeedCorrection) < 1e-4f && targetFeedCorr == 0.0f && targetShift == 0.0f
           && (uint32_t)(nowMs - chRunSinceMs) >= PID_LEARN_SETTLE_MS
           && isOutsideTempFresh(nowMs) && fabsf(fError) <= PID_LEARN_MAX_ERROR_C

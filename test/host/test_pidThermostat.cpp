@@ -846,6 +846,60 @@ static void test_supervisory_controls() {
   printf("test_supervisory_controls passed\n");
 }
 
+static void test_identification_lease() {
+  PidConfig cfg;
+  cfg.bEnabled = true;
+  cfg.bModeHeat = true;
+  cfg.bContinuous = true;
+  cfg.bClimb = false;
+  cfg.bFollowIsense = true;
+  cfg.fTargetTemp = 18.0f;
+
+  PidController pid;
+  const uint32_t t = UINT32_MAX - 1000;
+  pid.onRoomTemp(18.0f, t);
+  pid.onOutsideTemp(5.0f, t);
+  pid.step(cfg, t, true);
+  assert(pid.bControllingPic);
+
+  assert(!pid.startIdentification(cfg, 1800, -1, t, 3000));
+  assert(!pid.startIdentification(cfg, 1800, 16, t, 3000));
+  assert(!pid.startIdentification(cfg, 1850, 10, t, 3000));
+  assert(!pid.startIdentification(cfg, 1800, 10, t, 0));
+  assert(!pid.startIdentification(cfg, 1800, 10, t, 600001));
+  assert(pid.startIdentification(cfg, 1800, 10, t, 3000));
+  assert(!pid.startIdentification(cfg, 1800, 10, t+10, 3000));
+  assert(!pid.setTargetShift(.15f,t+10));
+  assert(!pid.setFeedCorrection(1.0f,t+10));
+  pid.step(cfg,t+2999,true);
+  assert(pid.bIdentificationActive && approx(pid.fError,.10f,.001f));
+  pid.step(cfg,t+3000);
+  assert(!pid.bIdentificationActive && approx(pid.fError,0.0f,.001f));
+
+  cfg.fTargetTemp = 20.0f;
+  pid.onRoomTemp(20.0f, t+5000);
+  assert(!pid.startIdentification(cfg, 2000, 1, t+5000, 3000));
+  assert(pid.startIdentification(cfg, 2000, -10, t+5000, 3000));
+  pid.onExternalTargetSet(cfg,20.0f,t+5001);
+  assert(!pid.bIdentificationActive); // even an explicit same-target write
+  assert(pid.startIdentification(cfg,2000,-10,t+5002,3000));
+  cfg.fTargetTemp = 20.5f; // bypass the setters to test the final guard
+  pid.step(cfg,t+5003);
+  assert(!pid.bIdentificationActive && approx(pid.fError,.5f,.001f));
+
+  cfg.fTargetTemp = 19.0f;
+  pid.onRoomTemp(19.0f,t+6000);
+  pid.onIsenseTrSet(cfg,19.0f,t+6000);
+  assert(pid.startIdentification(cfg,1900,10,t+6000,3000));
+  assert(pid.onIsenseTrSet(cfg,19.5f,t+6001));
+  assert(!pid.bIdentificationActive);
+  assert(pid.startIdentification(cfg,1950,10,t+6002,3000));
+  pid.onSlaveStatus(0x04);
+  pid.step(cfg,t+6003);
+  assert(!pid.bIdentificationActive);
+  assert(!PidController{}.bIdentificationActive);
+}
+
 int main() {
   test_disabled_by_default();
   test_failsafe_without_room_temp();
@@ -869,6 +923,7 @@ int main() {
   test_learning_waits();
   test_learning_converges();
   test_supervisory_controls();
+  test_identification_lease();
   printf("ALL PID THERMOSTAT TESTS PASSED!\n");
   return 0;
 }
